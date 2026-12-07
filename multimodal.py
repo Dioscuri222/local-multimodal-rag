@@ -336,21 +336,41 @@ def parse_pdf_file(
                 except Exception:
                     pass
 
-            # Collect embedded image refs (bytes extracted lazily during VLM captioning)
+            # Collect embedded image refs and emit deterministic image chunks for VLM enrichment
             if len(image_refs) < max_images:
                 seen_xrefs = set()
+                img_idx = 0
                 for img_info in page.get_images(full=True):
                     xref = int(img_info[0])
                     if xref in seen_xrefs:
                         continue
                     seen_xrefs.add(xref)
+                    img_idx += 1
+                    ctx_snippet = page_text[:400]
                     image_refs.append(
                         {
                             "pdf_path": path.resolve(),
                             "xref": xref,
                             "page": page_num,
-                            "context": page_text[:400],
+                            "context": ctx_snippet,
                         }
+                    )
+                    placeholder = f"Embedded PDF Image (page {page_num}, xref {xref})"
+                    if ctx_snippet:
+                        placeholder += f"\nContext: {ctx_snippet}"
+                    chunks.append(
+                        CodeChunk(
+                            file_path=rel_path,
+                            abs_path=abs_path,
+                            start_line=1,
+                            end_line=max(1, len(placeholder.splitlines())),
+                            content=placeholder[:max_chars],
+                            file_hash=file_hash,
+                            symbol=f"pdf_page_{page_num}_img_{img_idx}_xref_{xref}",
+                            truncated=len(placeholder) > max_chars,
+                            modality="image",
+                            page=page_num,
+                        )
                     )
                     if len(image_refs) >= max_images:
                         break
@@ -574,6 +594,31 @@ def unload_ollama_model(
         pass
 
 
+def strip_vlm_thinking(text: str) -> str:
+    cleaned = re.sub(r"<think>.*?</think>", "", text, flags=re.DOTALL)
+    if "</think>" in cleaned:
+        cleaned = cleaned.split("</think>", 1)[-1]
+    return cleaned.strip()
+
+
+def extract_pdf_image_bytes(pdf_path: Path, xref: int) -> Optional[bytes]:
+    """Lazily extract embedded image bytes for a specific PDF xref."""
+    import pymupdf
+
+    try:
+        validate_binary_file(pdf_path)
+        doc = pymupdf.open(str(pdf_path))
+        try:
+            info = doc.extract_image(int(xref))
+            if not info or not info.get("image"):
+                return None
+            return bytes(info["image"])
+        finally:
+            doc.close()
+    except Exception:
+        return None
+
+
 def caption_images_batch(
     items: List[Dict[str, Any]],
     model: Optional[str] = None,
@@ -585,8 +630,9 @@ def caption_images_batch(
     """
     Caption a batch of images with Ollama VLM under strict 4GB VRAM handoff:
     1) unload embedder before first VLM call
-    2) short-circuit immediately if Ollama is offline or VLM model is not pulled (404)
-    3) evict VLM (keep_alive=0) after batch completes
+    2) disable thinking mode (ready for qwen3-vl / gemma3 / minicpm-v)
+    3) short-circuit immediately if Ollama is offline or VLM model is not pulled (404)
+    4) evict VLM (keep_alive=0) after batch completes
     """
     if not items:
         return []
@@ -602,6 +648,8 @@ def caption_images_batch(
     try:
         for idx, item in enumerate(items):
             src = item.get("image_source")
+            if src is None and item.get("pdf_path") is not None and item.get("xref") is not None:
+                src = extract_pdf_image_bytes(Path(item["pdf_path"]), int(item["xref"]))
             if src is None:
                 continue
             try:
@@ -625,6 +673,7 @@ def caption_images_batch(
                         "prompt": prompt,
                         "images": [b64],
                         "stream": False,
+                        "think": False,
                         "keep_alive": "2m",
                         "options": {"temperature": 0.1, "num_predict": 256},
                     },
@@ -643,7 +692,7 @@ def caption_images_batch(
                 continue
 
             vlm_loaded = True
-            text = (resp.json().get("response") or "").strip()
+            text = strip_vlm_thinking(resp.json().get("response") or "")
             if text:
                 results[idx] = text
     finally:

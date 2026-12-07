@@ -807,16 +807,42 @@ def chunk_file_content(
         try:
             from multimodal import extract_markdown_multimodal_chunks
 
-            mm_chunks, _ = extract_markdown_multimodal_chunks(
+            doc_parent = Path(abs_path).parent
+            mm_chunks, img_refs = extract_markdown_multimodal_chunks(
                 content=content,
                 rel_path=rel_path,
                 abs_path=abs_path,
                 file_hash=file_hash,
-                repo_root=Path(abs_path).parent,
+                repo_root=doc_parent,
                 max_chars=max_chars,
             )
             if mm_chunks:
                 result_chunks.extend(mm_chunks)
+            for img_idx, ref in enumerate(img_refs, 1):
+                img_path = Path(ref["image_path"])
+                try:
+                    rel_img = img_path.relative_to(doc_parent).as_posix()
+                except ValueError:
+                    rel_img = img_path.name
+                parts = [f"Linked Image: {rel_img}"]
+                if ref.get("alt"):
+                    parts.append(f"Alt: {ref['alt']}")
+                if ref.get("context"):
+                    parts.append(f"Context: {ref['context']}")
+                body = "\n".join(parts)
+                result_chunks.append(
+                    CodeChunk(
+                        file_path=rel_path,
+                        abs_path=abs_path,
+                        start_line=int(ref.get("line", 1)),
+                        end_line=int(ref.get("line", 1)),
+                        content=body[:max_chars],
+                        file_hash=file_hash,
+                        symbol=f"md_img_{img_idx}",
+                        truncated=len(body) > max_chars,
+                        modality="image",
+                    )
+                )
         except Exception:
             pass
 

@@ -19,6 +19,10 @@ except ImportError:
     _rust_core = None
 
 from scanner import CodeChunk, RepoScanResult, scan_repository, scan_specific_files
+from telemetry import log_event
+
+_PDF_XREF_RE = re.compile(r"_xref_(\d+)$")
+_MD_LINKED_IMG_RE = re.compile(r"^Linked Image:\s*(.+)$", re.MULTILINE)
 
 SCHEMA_VERSION = "3"
 DEFAULT_JINA_HF_MODEL = "jinaai/jina-embeddings-v2-base-code"
@@ -650,6 +654,7 @@ def index_repository(
 
         git_fast = None if (force_reindex or not existing_hashes) else _try_git_changed_paths(root, last_git_head)
 
+        t_scan0 = time.perf_counter()
         if git_fast is not None:
             sync_mode = "git-fast"
             existing_changed_rels, deleted_rels, current_head = git_fast
@@ -686,28 +691,68 @@ def index_repository(
             changed_paths = {f.rel_path for f in changed_files}
             chunks_to_embed = [c for c in scan_result.chunks if c.file_path in changed_paths]
             current_head = _get_git_head(root)
+        scan_ms = (time.perf_counter() - t_scan0) * 1000.0
+
+        vlm_ms = 0.0
+        embed_ms = 0.0
+        db_ms = 0.0
+        fallbacks: List[str] = []
+        vlm_captioned = 0
 
         backend_used = "cached (no changes)"
         if chunks_to_embed:
             if enable_vlm:
                 img_chunks = [c for c in chunks_to_embed if c.modality == "image"]
                 if img_chunks:
-                    from multimodal import caption_images_batch
+                    from multimodal import caption_images_batch, resolve_safe_repo_path
 
+                    vlm_items: List[Dict[str, Any]] = []
+                    for c in img_chunks:
+                        fp_low = c.file_path.lower()
+                        xref_m = _PDF_XREF_RE.search(c.symbol or "")
+                        if fp_low.endswith(".pdf") and xref_m:
+                            vlm_items.append(
+                                {
+                                    "pdf_path": Path(c.abs_path),
+                                    "xref": int(xref_m.group(1)),
+                                    "context": c.content,
+                                }
+                            )
+                        elif fp_low.endswith((".md", ".mdx")):
+                            lm = _MD_LINKED_IMG_RE.search(c.content)
+                            resolved = (
+                                resolve_safe_repo_path(root, Path(c.abs_path), lm.group(1).strip())
+                                if lm
+                                else None
+                            )
+                            vlm_items.append({"image_source": resolved, "context": c.content})
+                        else:
+                            vlm_items.append({"image_source": Path(c.abs_path), "context": c.content})
+
+                    t_vlm0 = time.perf_counter()
                     evict_ollama_vram()
                     captions = caption_images_batch(
-                        [{"image_source": Path(c.abs_path), "context": c.content} for c in img_chunks],
+                        vlm_items,
                         unload_embedder_fn=unload_cached_embedder,
                     )
+                    vlm_ms = (time.perf_counter() - t_vlm0) * 1000.0
                     for c, cap in zip(img_chunks, captions):
                         if cap:
+                            vlm_captioned += 1
                             c.content = f"{c.content}\nVisual Description: {cap}"
                             c.end_line = max(1, len(c.content.splitlines()))
+                    if vlm_captioned < len(img_chunks):
+                        fallbacks.append("vlm_partial_or_offline")
 
+            t_emb0 = time.perf_counter()
             texts = [format_chunk_for_embedding(c) for c in chunks_to_embed]
             vectors = embedder.encode(texts, batch_size=batch_size)
+            embed_ms = (time.perf_counter() - t_emb0) * 1000.0
             backend_used = embedder.active_backend or backend
+            if backend_used.startswith("lexical-hash"):
+                fallbacks.append("degraded_hash_backend")
 
+            t_db0 = time.perf_counter()
             if changed_paths:
                 conn.executemany(
                     "DELETE FROM chunks_fts WHERE file_path = ?;",
@@ -740,6 +785,7 @@ def index_repository(
                 ],
             )
             _insert_chunks_and_fts(conn, chunks_to_embed, vectors)
+            db_ms = (time.perf_counter() - t_db0) * 1000.0
 
         conn.execute(
             "INSERT OR REPLACE INTO meta (key, value) VALUES ('repo_root', ?);",
@@ -772,6 +818,20 @@ def index_repository(
         embedder.unload()
 
     unchanged_count = max(0, total_files_in_db - len(changed_files))
+    elapsed = round(time.perf_counter() - t0, 2)
+    log_event(
+        "index",
+        repo=str(root),
+        stages_ms={"scan_ms": scan_ms, "vlm_ms": vlm_ms, "embed_ms": embed_ms, "db_ms": db_ms},
+        meta={
+            "backend": backend_used,
+            "sync_mode": sync_mode,
+            "indexed_files": len(changed_files),
+            "new_chunks": len(chunks_to_embed),
+            "vlm_captioned": vlm_captioned,
+            "fallbacks": fallbacks,
+        },
+    )
     return IndexStats(
         repo_root=str(root),
         db_path=str(db_path),
@@ -782,7 +842,7 @@ def index_repository(
         total_chunks=total_chunks_in_db,
         new_chunks_embedded=len(chunks_to_embed),
         backend_used=backend_used,
-        elapsed_seconds=round(time.perf_counter() - t0, 2),
+        elapsed_seconds=elapsed,
         sync_mode=sync_mode,
     )
 
@@ -847,6 +907,7 @@ def search_repository(
     if not db_path.exists():
         return []
 
+    t_db0 = time.perf_counter()
     conn = sqlite3.connect(str(db_path), timeout=30.0)
     try:
         if _needs_schema_migration(conn):
@@ -854,6 +915,7 @@ def search_repository(
             index_repository(
                 repo_path, backend=backend, force_reindex=True, custom_db_path=custom_db_path
             )
+            t_db0 = time.perf_counter()
             conn = sqlite3.connect(str(db_path), timeout=30.0)
 
         if modality:
@@ -889,9 +951,14 @@ def search_repository(
                 bm25_ranks = {}
     finally:
         conn.close()
+    db_ms = (time.perf_counter() - t_db0) * 1000.0
 
+    t_q0 = time.perf_counter()
     embedder = _get_cached_embedder(backend)
     q_vec = embedder.encode([query])[0]
+    embed_query_ms = (time.perf_counter() - t_q0) * 1000.0
+
+    t_sc0 = time.perf_counter()
 
     dim = q_vec.shape[0]
     valid_rows = []
@@ -979,6 +1046,20 @@ def search_repository(
             selected.append(hit)
             if len(selected) >= top_k:
                 break
+
+    score_ms = (time.perf_counter() - t_sc0) * 1000.0
+    log_event(
+        "search",
+        repo=str(Path(repo_path).resolve()),
+        stages_ms={"db_ms": db_ms, "embed_query_ms": embed_query_ms, "score_ms": score_ms},
+        meta={
+            "backend": embedder.active_backend or backend,
+            "modality": modality or "all",
+            "candidates": len(valid_rows),
+            "hits": len(selected),
+            "rust_cosine": _rust_core is not None,
+        },
+    )
 
     return selected
 
