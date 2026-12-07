@@ -272,6 +272,10 @@ class JinaCodeEmbedder:
         if self.active_backend is not None:
             return
 
+        if self.backend in {"hash", "lexical-hash"}:
+            self.active_backend = "lexical-hash (offline fallback)"
+            return
+
         if self.backend == "ollama":
             self.active_backend = f"ollama ({self.ollama_model})"
             return
@@ -856,6 +860,34 @@ _QUERY_STOPWORDS: Set[str] = {
 }
 
 
+_DOC_QUERY_HINTS = {"readme", "docs", "documentation", "markdown", "plan", "changelog"}
+_TEST_QUERY_HINTS = {"test", "tests", "unittest", "pytest", "spec", "fixture", "mock"}
+
+
+def _source_priority_adjustment(query: str, file_path: str, modality: str = "code") -> float:
+    """Subtle tie-breaker favoring implementation code over README/tests on general code queries."""
+    if modality != "code":
+        return 0.0
+    q_tokens = set(re.findall(r"[a-zA-Z0-9_]+", query.lower()))
+    fp_low = file_path.lower().replace("\\", "/")
+    fname = Path(fp_low).name
+
+    is_test_file = (
+        fp_low.startswith("tests/")
+        or "/tests/" in fp_low
+        or fname.startswith("test_")
+        or fname.endswith(("_test.py", ".test.ts", ".test.js", ".spec.ts", ".spec.js"))
+    )
+    if is_test_file and not (q_tokens & _TEST_QUERY_HINTS):
+        return -0.04
+
+    is_meta_doc = fname in {"readme.md", "project_map.md", "changelog.md"} or fname.startswith("plan_")
+    if is_meta_doc and not (q_tokens & _DOC_QUERY_HINTS):
+        return -0.035
+
+    return 0.0
+
+
 def compute_lexical_bonus(query: str, file_path: str, content: str) -> float:
     tokens = [
         t.lower()
@@ -1007,7 +1039,8 @@ def search_repository(
         norm_rrf = rrf / max_rrf
 
         lex_bonus = min(0.10, compute_lexical_bonus(query, file_path, content))
-        hybrid_score = round((0.65 * sem_score) + (0.25 * norm_rrf) + lex_bonus, 4)
+        prio_adj = _source_priority_adjustment(query, file_path, row_modality or "code") if not modality else 0.0
+        hybrid_score = round((0.65 * sem_score) + (0.25 * norm_rrf) + lex_bonus + prio_adj, 4)
 
         scored_candidates.append(
             SearchHit(
