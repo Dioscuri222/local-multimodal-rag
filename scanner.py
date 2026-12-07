@@ -46,6 +46,8 @@ DEFAULT_IGNORE_DIRS: Set[str] = {
     "coverage",
     "htmlcov",
     "site-packages",
+    "python_embeded",
+    "__pypackages__",
     ".local_rag",
     ".system_generated",
 }
@@ -64,6 +66,7 @@ DEFAULT_IGNORE_FILES: Set[str] = {
     ".DS_Store",
     "Thumbs.db",
     ".local_rag_eval.json",
+    ".local_rag_ignore",
 }
 
 # Tool-private folders: never indexed, so the golden sets cannot leak answers into search.
@@ -304,17 +307,18 @@ class RepoScanResult:
 
 
 def load_gitignore_patterns(repo_root: Path) -> List[str]:
-    gitignore_path = repo_root / ".gitignore"
     patterns: List[str] = []
-    if gitignore_path.is_file():
-        try:
-            for raw_line in gitignore_path.read_text(encoding="utf-8", errors="ignore").splitlines():
-                line = raw_line.strip()
-                if not line or line.startswith("#") or line.startswith("!"):
-                    continue
-                patterns.append(line.rstrip("/"))
-        except OSError:
-            pass
+    for ignore_name in (".gitignore", ".local_rag_ignore"):
+        ignore_path = repo_root / ignore_name
+        if ignore_path.is_file():
+            try:
+                for raw_line in ignore_path.read_text(encoding="utf-8", errors="ignore").splitlines():
+                    line = raw_line.strip()
+                    if not line or line.startswith("#") or line.startswith("!"):
+                        continue
+                    patterns.append(line.rstrip("/"))
+            except OSError:
+                pass
     return patterns
 
 

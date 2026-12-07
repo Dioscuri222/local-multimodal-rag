@@ -25,8 +25,10 @@ _PDF_XREF_RE = re.compile(r"_xref_(\d+)$")
 _MD_LINKED_IMG_RE = re.compile(r"^Linked Image:\s*(.+)$", re.MULTILINE)
 
 SCHEMA_VERSION = "3"
-DEFAULT_JINA_HF_MODEL = "jinaai/jina-embeddings-v2-base-code"
-DEFAULT_JINA_OLLAMA_MODEL = "unclemusclez/jina-embeddings-v2-base-code"
+DEFAULT_JINA_HF_MODEL = os.environ.get("LOCAL_RAG_EMBED_MODEL", "jinaai/jina-embeddings-v2-base-code")
+DEFAULT_JINA_OLLAMA_MODEL = os.environ.get(
+    "LOCAL_RAG_OLLAMA_EMBED_MODEL", "unclemusclez/jina-embeddings-v2-base-code"
+)
 OLLAMA_BASE_URL = "http://127.0.0.1:11434"
 CACHE_ROOT = Path(__file__).resolve().parent / "data"
 
@@ -310,7 +312,7 @@ class JinaCodeEmbedder:
         import torch.nn.functional as F
 
         all_vecs: List[np.ndarray] = []
-        with torch.no_grad():
+        with torch.inference_mode():
             for i in range(0, len(texts), batch_size):
                 batch = texts[i : i + batch_size]
                 encoded = self._tokenizer(
@@ -560,9 +562,9 @@ def _try_git_changed_paths(
     except Exception:
         return None
 
-    # Normalize POSIX slashes and check for .gitignore changes
+    # Normalize POSIX slashes and check for .gitignore / .local_rag_ignore changes
     normalized = {p.replace("\\", "/") for p in changed if p}
-    if ".gitignore" in normalized:
+    if ".gitignore" in normalized or ".local_rag_ignore" in normalized:
         return None
 
     existing_changed: List[str] = []
