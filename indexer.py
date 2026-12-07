@@ -33,6 +33,34 @@ def get_http_session() -> requests.Session:
     return session
 
 
+def evict_ollama_vram(
+    ollama_url: str = OLLAMA_BASE_URL,
+    session: Optional[requests.Session] = None,
+) -> List[str]:
+    """Unload any models currently held in Ollama VRAM so Stage 1 CUDA/VLM has full headroom."""
+    sess = session or get_http_session()
+    base = ollama_url.rstrip("/")
+    evicted: List[str] = []
+    try:
+        resp = sess.get(f"{base}/api/ps", timeout=3)
+        if resp.status_code != 200:
+            return evicted
+        models = [m.get("name", "") for m in resp.json().get("models", []) if m.get("name")]
+        for name in models:
+            try:
+                sess.post(
+                    f"{base}/api/generate",
+                    json={"model": name, "prompt": "", "keep_alive": 0, "stream": False},
+                    timeout=5,
+                )
+                evicted.append(name)
+            except Exception:
+                pass
+    except Exception:
+        pass
+    return evicted
+
+
 @dataclass
 class SearchHit:
     file_path: str
@@ -129,7 +157,7 @@ class JinaCodeEmbedder:
     def _init_torch(self) -> None:
         import torch
         import transformers.pytorch_utils as _pt_utils
-        from transformers import AutoModel, AutoTokenizer
+        from transformers import AutoConfig, AutoModel, AutoTokenizer
 
         if not hasattr(_pt_utils, "find_pruneable_heads_and_indices"):
             def _find_pruneable_heads_and_indices(heads, n_heads, head_size, already_pruned_heads):
@@ -179,9 +207,17 @@ class JinaCodeEmbedder:
         self._tokenizer = AutoTokenizer.from_pretrained(
             self.hf_model, trust_remote_code=True, local_files_only=True
         )
+        config = AutoConfig.from_pretrained(
+            self.hf_model, trust_remote_code=True, local_files_only=True
+        )
+        if not hasattr(config, "is_decoder"):
+            config.is_decoder = False
+        if not hasattr(config, "add_cross_attention"):
+            config.add_cross_attention = False
         try:
             self._model = AutoModel.from_pretrained(
                 self.hf_model,
+                config=config,
                 trust_remote_code=True,
                 dtype=dtype,
                 local_files_only=True,
@@ -189,11 +225,25 @@ class JinaCodeEmbedder:
         except TypeError:
             self._model = AutoModel.from_pretrained(
                 self.hf_model,
+                config=config,
                 trust_remote_code=True,
                 torch_dtype=dtype,
                 local_files_only=True,
             )
         self._model.to(self.device)
+        if not hasattr(self._model, "get_extended_attention_mask"):
+            def _get_extended_attention_mask(attention_mask, input_shape, device=None):
+                if attention_mask.dim() == 3:
+                    extended = attention_mask[:, None, :, :]
+                elif attention_mask.dim() == 2:
+                    extended = attention_mask[:, None, None, :]
+                else:
+                    raise ValueError(f"Wrong shape for attention_mask ({attention_mask.shape})")
+                extended = extended.to(dtype=dtype)
+                return (1.0 - extended) * torch.finfo(dtype).min
+            self._model.get_extended_attention_mask = _get_extended_attention_mask
+        if not hasattr(self._model, "get_head_mask"):
+            self._model.get_head_mask = lambda head_mask, num_hidden_layers: [None] * num_hidden_layers
         self._model.eval()
         self.active_backend = f"torch ({self.hf_model} on {self.device})"
 
@@ -223,8 +273,20 @@ class JinaCodeEmbedder:
             return
 
         if self.backend == "torch":
+            evict_ollama_vram(self.ollama_url)
             self._init_torch()
             return
+
+        # In auto mode, prefer PyTorch CUDA FP16 directly on GPU if cached locally
+        try:
+            import torch
+
+            if torch.cuda.is_available():
+                evict_ollama_vram(self.ollama_url)
+                self._init_torch()
+                return
+        except Exception:
+            pass
 
         if self._is_ollama_model_available():
             self.active_backend = f"ollama ({self.ollama_model})"
@@ -233,10 +295,7 @@ class JinaCodeEmbedder:
         try:
             self._init_torch()
         except Exception:
-            if self._is_ollama_model_available():
-                self.active_backend = f"ollama ({self.ollama_model})"
-            else:
-                self.active_backend = "lexical-hash (offline fallback)"
+            self.active_backend = "lexical-hash (offline fallback)"
 
     def _encode_torch(self, texts: List[str], batch_size: int = 16) -> np.ndarray:
         import torch
@@ -253,6 +312,8 @@ class JinaCodeEmbedder:
                     max_length=1024,
                     return_tensors="pt",
                 ).to(self.device)
+                if "token_type_ids" not in encoded:
+                    encoded["token_type_ids"] = torch.zeros_like(encoded["input_ids"])
 
                 outputs = self._model(**encoded)
                 token_embeddings = outputs[0]
@@ -633,6 +694,7 @@ def index_repository(
                 if img_chunks:
                     from multimodal import caption_images_batch
 
+                    evict_ollama_vram()
                     captions = caption_images_batch(
                         [{"image_source": Path(c.abs_path), "context": c.content} for c in img_chunks],
                         unload_embedder_fn=unload_cached_embedder,
