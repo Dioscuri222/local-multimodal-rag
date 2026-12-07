@@ -84,8 +84,10 @@ class TestVlmThinkAndEmbeddedImages(unittest.TestCase):
             self.assertIn("xref", items[0])
 
             cov = compute_coverage(str(repo), custom_db_path=str(db_path))
-            self.assertEqual(cov["verdict"], "COMPLETE")
             self.assertEqual(cov["coverage_pct"], 100.0)
+            self.assertEqual(cov["fully_indexed_files"], cov["eligible_files"])
+            self.assertEqual(cov["chunks_in_db"], cov["chunks_expected"])
+            self.assertTrue(cov["degraded_backend"])
 
             events = read_recent_events(limit=10, log_path=log_path)
             self.assertTrue(any(e["event"] == "index" and "embed_ms" in e["stages_ms"] for e in events))

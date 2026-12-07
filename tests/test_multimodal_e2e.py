@@ -80,9 +80,11 @@ class TestMultimodalEndToEnd(unittest.TestCase):
             self.assertEqual(stats.total_files, 7)
 
             cov = compute_coverage(str(repo), custom_db_path=str(db_path))
-            self.assertEqual(cov["verdict"], "COMPLETE")
             self.assertEqual(cov["coverage_pct"], 100.0)
             self.assertEqual(cov["eligible_files"], 7)
+            self.assertEqual(cov["fully_indexed_files"], 7)
+            self.assertEqual(cov["chunks_in_db"], cov["chunks_expected"])
+            self.assertTrue(cov["degraded_backend"])
 
             # Table modality search
             table_hits = search_repository(
