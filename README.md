@@ -40,12 +40,14 @@ A **100% local codebase & multimodal document indexing tool** that maps reposito
 1. **Stage 1 — Code + Multimodal Ingestion & Hybrid Search (`scanner.py`, `multimodal.py`, `indexer.py`)**
    - **Code & Text:** AST-aware Python chunking (`ClassName.method_name`), comment/string-aware brace block chunking for JS/TS/Go/Rust/C-family, non-truncating long-line splitting, plus Markdown table (`modality="table"`) and block LaTeX `$$...$$` (`modality="equation"`) extraction.
    - **Multimodal Documents:**
-     - **PDF (`.pdf`):** Page-numbered text (`modality="doc"`), structured Markdown tables via `PyMuPDF` `find_tables()` (`modality="table"`), LaTeX blocks (`modality="equation"`), and embedded image refs.
+     - **PDF (`.pdf`):** Page-numbered text (`modality="doc"`), structured Markdown tables via `PyMuPDF` `find_tables()` (`modality="table"`), LaTeX blocks (`modality="equation"`), and embedded PDF image extraction (`xref`) enriched via VLM.
      - **Office (`.docx`, `.pptx`, `.xlsx`):** Paragraphs, slide-numbered text/tables, and sheet-numbered tables with row/column caps.
-     - **Images (`.png`, `.jpg`, `.jpeg`, `.webp`):** Captioned via local Ollama VLM (`qwen2.5vl:3b` default, override via `LOCAL_RAG_VLM_MODEL`) with strict 4GB VRAM handoff (`unload_cached_embedder()` before VLM, `keep_alive: 0` eviction after batch) and safe metadata fallback when VLM is offline/uninstalled.
+     - **Images (`.png`, `.jpg`, `.jpeg`, `.webp`) & Linked Markdown Images:** Captioned via local Ollama VLM (`qwen2.5vl:3b` default, override via `LOCAL_RAG_VLM_MODEL` — ready for `qwen3-vl:4b`, `gemma3:4b`, or `minicpm-v` with `think: false`) under strict 4GB VRAM handoff (`evict_ollama_vram()` + `unload_cached_embedder()` before VLM, `keep_alive: 0` eviction after batch) and safe metadata fallback when VLM is offline.
+   - **Performance & Ignore Controls:** Prefers PyTorch CUDA FP16 (`torch.inference_mode()`) directly on GPU when cached locally (default `jinaai/jina-embeddings-v2-base-code`, optional override via `LOCAL_RAG_EMBED_MODEL`), skips portable runtimes (`python_embeded/`, `__pypackages__/`), and supports per-repo `.local_rag_ignore` files (same syntax as `.gitignore`).
+   - **Structured Telemetry (`telemetry.py`):** Logs per-stage timings (`scan_ms`, `vlm_ms`, `embed_ms`, `db_ms`, `embed_query_ms`, `score_ms`), dominant bottlenecks, and fallbacks to `data/localrag.log.jsonl` (5 MB auto-rotation, optional syslog forwarding via `LOCAL_RAG_SYSLOG_ADDR=host:port`).
    - **Security Guards:** 25 MB binary size limit, zip-bomb & archive path-traversal validation for Office files, Pillow pixel-bomb limit, and repo-root containment for Markdown image paths.
    - **Storage & Sync:** Incremental SQLite **Schema v3** + FTS5 (`data/<repo_name>_<hash>.db`) storing `modality` (`code | doc | table | equation | image`) and `page` metadata, with SHA-256 change detection, git-fast incremental sync, and automatic sync on `search` (`auto_index=True`).
-   - **Scoring:** Vectorized cosine similarity fused with SQLite FTS5 BM25 via Reciprocal Rank Fusion (RRF), lexical bonus, per-file diversification, and optional `modality` filtering.
+   - **Scoring:** Vectorized cosine similarity fused with SQLite FTS5 BM25 via Reciprocal Rank Fusion (RRF), lexical bonus, implementation-vs-docs tie-breaker (`Recall@1: 91.7%`, `Recall@3: 100.0%`, `MRR: 0.9583`), per-file diversification, and optional `modality` filtering.
 
 2. **Stage 2 — Local Summarizer (`summarizer.py`)**
    - **Runtime:** Ollama (`http://127.0.0.1:11434`)
@@ -101,6 +103,10 @@ python cli.py eval "/path/to/your/repo" --verbose
 # 8. Manage cached index databases
 python cli.py cache list
 python cli.py cache clean --repo "/path/to/your/repo"
+
+# 9. Inspect structured JSONL pipeline bottlenecks & fallbacks
+python cli.py logs --limit 20
+python cli.py logs --event index
 ```
 
 ---
