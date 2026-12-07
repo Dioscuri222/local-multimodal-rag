@@ -372,5 +372,57 @@ def cache_clean_cmd(
     )
 
 
+@app.command("logs")
+def logs_cmd(
+    limit: int = typer.Option(20, "--limit", "-n", help="Number of recent telemetry events to inspect"),
+    event: Optional[str] = typer.Option(None, "--event", "-e", help="Filter by event type (index, search)"),
+) -> None:
+    """Inspect structured JSONL telemetry logs and identify pipeline bottlenecks."""
+    from telemetry import read_recent_events, resolve_log_path, summarize_bottlenecks
+
+    events = read_recent_events(limit=limit, event_filter=event)
+    if not events:
+        console.print(f"[yellow]No telemetry events found at {resolve_log_path()}.[/yellow]")
+        return
+
+    summary = summarize_bottlenecks(events)
+    sum_table = Table(title=f"Pipeline Bottleneck Summary ({summary['total_events']} events)", show_header=False)
+    sum_table.add_column("Metric", style="cyan")
+    sum_table.add_column("Value", style="white")
+    sum_table.add_row("Log File", str(resolve_log_path()))
+    sum_table.add_row("Top Bottleneck Stage", f"[bold yellow]{summary['top_bottleneck'] or '-'}[/bold yellow]")
+    if summary["avg_stage_ms"]:
+        avg_str = ", ".join(f"{k}={v}ms" for k, v in sorted(summary["avg_stage_ms"].items(), key=lambda kv: -kv[1]))
+        sum_table.add_row("Avg Stage Timings", avg_str)
+    if summary["fallback_counts"]:
+        fb_str = ", ".join(f"{k}={v}" for k, v in summary["fallback_counts"].items())
+        sum_table.add_row("Fallbacks / Warnings", f"[red]{fb_str}[/red]")
+    else:
+        sum_table.add_row("Fallbacks / Warnings", "[green]none[/green]")
+    console.print(sum_table)
+
+    ev_table = Table(title="Recent Telemetry Events", show_header=True)
+    ev_table.add_column("Timestamp", style="dim", no_wrap=True)
+    ev_table.add_column("Event", style="cyan")
+    ev_table.add_column("Repo")
+    ev_table.add_column("Total (ms)", justify="right")
+    ev_table.add_column("Bottleneck", style="yellow")
+    ev_table.add_column("Details")
+    for ev in events[-limit:]:
+        meta = ev.get("meta") or {}
+        details = meta.get("backend", "")
+        if meta.get("fallbacks"):
+            details = f"{details} | fallbacks={','.join(meta['fallbacks'])}".strip(" |")
+        ev_table.add_row(
+            str(ev.get("ts", "")),
+            str(ev.get("event", "")),
+            str(ev.get("repo", "")),
+            str(ev.get("total_ms", "")),
+            str(ev.get("bottleneck_stage", "-")),
+            details,
+        )
+    console.print(ev_table)
+
+
 if __name__ == "__main__":
     app()
