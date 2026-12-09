@@ -104,11 +104,16 @@ def index_cmd(
         "-f",
         help="Force full re-embedding of all files ignoring incremental cache",
     ),
+    vlm: bool = typer.Option(
+        True,
+        "--vlm/--no-vlm",
+        help="Caption images via local Ollama VLM (use --no-vlm for faster text/table indexing)",
+    ),
 ) -> None:
     """Scan repository files, chunk code, and build/update the local Jina vector index."""
     repo_root = str(Path(repo).resolve())
-    console.print(f"[bold cyan]Indexing repository:[/bold cyan] {repo_root} (backend={backend})")
-    stats = index_repository(repo_root, backend=backend, force_reindex=force)
+    console.print(f"[bold cyan]Indexing repository:[/bold cyan] {repo_root} (backend={backend}, vlm={vlm})")
+    stats = index_repository(repo_root, backend=backend, force_reindex=force, enable_vlm=vlm)
 
     table = Table(title="Indexing Summary", show_header=False)
     table.add_column("Metric", style="cyan")

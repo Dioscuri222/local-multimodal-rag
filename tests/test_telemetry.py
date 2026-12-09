@@ -65,6 +65,18 @@ class TestTelemetry(unittest.TestCase):
             self.assertEqual(summary["fallback_counts"]["vlm_offline"], 2)
             self.assertGreater(summary["avg_stage_ms"]["embed_ms"], 950.0)
 
+    def test_log_event_respects_local_rag_log_path_off(self):
+        from unittest.mock import patch
+
+        with tempfile.TemporaryDirectory() as tmp:
+            fake_default = Path(tmp) / "should_not_exist.jsonl"
+            with patch("telemetry.DEFAULT_LOG_PATH", fake_default), patch.dict(
+                "os.environ", {"LOCAL_RAG_LOG_PATH": "off"}
+            ):
+                entry = log_event("index", repo="demo", stages_ms={"scan_ms": 10.0})
+            self.assertEqual(entry["event"], "index")
+            self.assertFalse(fake_default.exists())
+
 
 if __name__ == "__main__":
     unittest.main()

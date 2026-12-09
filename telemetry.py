@@ -35,10 +35,12 @@ def _get_syslog_logger() -> Optional[logging.Logger]:
         return None
 
 
-def resolve_log_path(log_path: Optional[Path] = None) -> Path:
+def resolve_log_path(log_path: Optional[Path] = None) -> Optional[Path]:
     if log_path is not None:
         return Path(log_path)
     env_path = os.environ.get("LOCAL_RAG_LOG_PATH", "").strip()
+    if env_path.lower() in {"off", "none", "null", "0"}:
+        return None
     if env_path:
         return Path(env_path)
     return DEFAULT_LOG_PATH
@@ -80,6 +82,8 @@ def log_event(
     }
 
     target = resolve_log_path(log_path)
+    if target is None:
+        return entry
     try:
         target.parent.mkdir(parents=True, exist_ok=True)
         _rotate_if_needed(target, max_bytes)
@@ -104,7 +108,7 @@ def read_recent_events(
     log_path: Optional[Path] = None,
 ) -> List[Dict[str, Any]]:
     target = resolve_log_path(log_path)
-    if not target.is_file():
+    if target is None or not target.is_file():
         return []
     events: List[Dict[str, Any]] = []
     try:
