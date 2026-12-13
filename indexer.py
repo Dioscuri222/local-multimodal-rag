@@ -719,50 +719,77 @@ def index_repository(
 
         backend_used = "cached (no changes)"
         if chunks_to_embed:
-            if enable_vlm:
-                img_chunks = [c for c in chunks_to_embed if c.modality == "image"]
-                if img_chunks:
-                    from multimodal import caption_images_batch, resolve_safe_repo_path
+            img_chunks_all = [c for c in chunks_to_embed if c.modality == "image"]
+            log_event(
+                "index_stage",
+                repo=str(root),
+                stages_ms={"scan_ms": scan_ms},
+                meta={
+                    "stage": "scan_done",
+                    "changed_files": len(changed_files),
+                    "new_chunks": len(chunks_to_embed),
+                    "image_chunks": len(img_chunks_all),
+                },
+            )
+            if enable_vlm and img_chunks_all:
+                img_chunks = img_chunks_all
+                from multimodal import caption_images_batch, resolve_safe_repo_path
 
-                    vlm_items: List[Dict[str, Any]] = []
-                    for c in img_chunks:
-                        fp_low = c.file_path.lower()
-                        xref_m = _PDF_XREF_RE.search(c.symbol or "")
-                        if fp_low.endswith(".pdf") and xref_m:
-                            vlm_items.append(
-                                {
-                                    "pdf_path": Path(c.abs_path),
-                                    "xref": int(xref_m.group(1)),
-                                    "context": c.content,
-                                }
-                            )
-                        elif fp_low.endswith((".md", ".mdx")):
-                            lm = _MD_LINKED_IMG_RE.search(c.content)
-                            resolved = (
-                                resolve_safe_repo_path(root, Path(c.abs_path), lm.group(1).strip())
-                                if lm
-                                else None
-                            )
-                            vlm_items.append({"image_source": resolved, "context": c.content})
-                        else:
-                            vlm_items.append({"image_source": Path(c.abs_path), "context": c.content})
+                vlm_items: List[Dict[str, Any]] = []
+                for c in img_chunks:
+                    fp_low = c.file_path.lower()
+                    xref_m = _PDF_XREF_RE.search(c.symbol or "")
+                    if fp_low.endswith(".pdf") and xref_m:
+                        vlm_items.append(
+                            {
+                                "pdf_path": Path(c.abs_path),
+                                "xref": int(xref_m.group(1)),
+                                "context": c.content,
+                            }
+                        )
+                    elif fp_low.endswith((".md", ".mdx")):
+                        lm = _MD_LINKED_IMG_RE.search(c.content)
+                        resolved = (
+                            resolve_safe_repo_path(root, Path(c.abs_path), lm.group(1).strip())
+                            if lm
+                            else None
+                        )
+                        vlm_items.append({"image_source": resolved, "context": c.content})
+                    else:
+                        vlm_items.append({"image_source": Path(c.abs_path), "context": c.content})
 
-                    t_vlm0 = time.perf_counter()
-                    evict_ollama_vram()
-                    captions = caption_images_batch(
-                        vlm_items,
-                        unload_embedder_fn=unload_cached_embedder,
-                        budget_seconds=vlm_budget_seconds,
-                    )
-                    vlm_ms = (time.perf_counter() - t_vlm0) * 1000.0
-                    for c, cap in zip(img_chunks, captions):
-                        if cap:
-                            vlm_captioned += 1
-                            c.content = f"{c.content}\nVisual Description: {cap}"
-                            c.end_line = max(1, len(c.content.splitlines()))
-                    if vlm_captioned < len(img_chunks):
-                        fallbacks.append("vlm_partial_or_offline")
+                def _log_vlm_progress(done: int, total: int, elapsed_ms: float) -> None:
+                    if done % 5 == 0 or done == total:
+                        log_event(
+                            "index_stage",
+                            repo=str(root),
+                            stages_ms={"vlm_ms": elapsed_ms},
+                            meta={"stage": "vlm_progress", "done": done, "total": total},
+                        )
 
+                t_vlm0 = time.perf_counter()
+                evict_ollama_vram()
+                captions = caption_images_batch(
+                    vlm_items,
+                    unload_embedder_fn=unload_cached_embedder,
+                    budget_seconds=vlm_budget_seconds,
+                    on_progress=_log_vlm_progress,
+                )
+                vlm_ms = (time.perf_counter() - t_vlm0) * 1000.0
+                for c, cap in zip(img_chunks, captions):
+                    if cap:
+                        vlm_captioned += 1
+                        c.content = f"{c.content}\nVisual Description: {cap}"
+                        c.end_line = max(1, len(c.content.splitlines()))
+                if vlm_captioned < len(img_chunks):
+                    fallbacks.append("vlm_partial_or_offline")
+
+            log_event(
+                "index_stage",
+                repo=str(root),
+                stages_ms={"vlm_ms": vlm_ms},
+                meta={"stage": "embed_start", "new_chunks": len(chunks_to_embed)},
+            )
             t_emb0 = time.perf_counter()
             texts = [format_chunk_for_embedding(c) for c in chunks_to_embed]
             vectors = embedder.encode(texts, batch_size=batch_size)
