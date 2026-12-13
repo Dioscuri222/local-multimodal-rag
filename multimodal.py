@@ -2,6 +2,7 @@ import base64
 import io
 import os
 import re
+import time
 import zipfile
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Tuple, Union
@@ -625,6 +626,8 @@ def caption_images_batch(
     ollama_url: str = OLLAMA_BASE_URL,
     unload_embedder_fn: Optional[Callable[[], None]] = None,
     timeout: int = 90,
+    budget_seconds: Optional[float] = 60.0,
+    on_progress: Optional[Callable[[int, int, float], None]] = None,
     session: Optional[requests.Session] = None,
 ) -> List[Optional[str]]:
     """
@@ -645,8 +648,11 @@ def caption_images_batch(
     if unload_embedder_fn is not None:
         unload_embedder_fn()
 
+    t_start = time.perf_counter()
     try:
         for idx, item in enumerate(items):
+            if budget_seconds is not None and (time.perf_counter() - t_start) >= budget_seconds:
+                break
             src = item.get("image_source")
             if src is None and item.get("pdf_path") is not None and item.get("xref") is not None:
                 src = extract_pdf_image_bytes(Path(item["pdf_path"]), int(item["xref"]))
@@ -695,6 +701,8 @@ def caption_images_batch(
             text = strip_vlm_thinking(resp.json().get("response") or "")
             if text:
                 results[idx] = text
+            if on_progress is not None:
+                on_progress(idx + 1, len(items), (time.perf_counter() - t_start) * 1000.0)
     finally:
         if vlm_loaded:
             unload_ollama_model(active_model, ollama_url=ollama_url, session=sess)

@@ -624,6 +624,7 @@ def index_repository(
     custom_db_path: Optional[str] = None,
     batch_size: int = 16,
     enable_vlm: bool = True,
+    vlm_budget_seconds: Optional[float] = 60.0,
 ) -> IndexStats:
     t0 = time.perf_counter()
     root = Path(repo_path).resolve()
@@ -740,6 +741,7 @@ def index_repository(
                     captions = caption_images_batch(
                         vlm_items,
                         unload_embedder_fn=unload_cached_embedder,
+                        budget_seconds=vlm_budget_seconds,
                     )
                     vlm_ms = (time.perf_counter() - t_vlm0) * 1000.0
                     for c, cap in zip(img_chunks, captions):
