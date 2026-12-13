@@ -22,6 +22,7 @@ class TestZeroLossOptimizations(unittest.TestCase):
             patterns = load_gitignore_patterns(repo)
             self.assertIn("vendor_sdk", patterns)
             self.assertIn("python_embeded", DEFAULT_IGNORE_DIRS)
+            self.assertIn(".gradle", DEFAULT_IGNORE_DIRS)
 
             scan = scan_repository(str(repo))
             rel_paths = [f.rel_path for f in scan.files]

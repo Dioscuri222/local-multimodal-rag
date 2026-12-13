@@ -43,6 +43,7 @@ DEFAULT_IGNORE_DIRS: Set[str] = {
     ".turbo",
     ".idea",
     ".vscode",
+    ".gradle",
     "coverage",
     "htmlcov",
     "site-packages",
