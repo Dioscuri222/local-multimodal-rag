@@ -42,9 +42,9 @@ A **100% local codebase & multimodal document indexing tool** that maps reposito
    - **Multimodal Documents:**
      - **PDF (`.pdf`):** Page-numbered text (`modality="doc"`), structured Markdown tables via `PyMuPDF` `find_tables()` (`modality="table"`), LaTeX blocks (`modality="equation"`), and embedded PDF image extraction (`xref`) enriched via VLM.
      - **Office (`.docx`, `.pptx`, `.xlsx`):** Paragraphs, slide-numbered text/tables, and sheet-numbered tables with row/column caps.
-     - **Images (`.png`, `.jpg`, `.jpeg`, `.webp`) & Linked Markdown Images:** Captioned via local Ollama VLM (`qwen2.5vl:3b` default, override via `LOCAL_RAG_VLM_MODEL` — ready for `qwen3-vl:4b`, `gemma3:4b`, or `minicpm-v` with `think: false`) under strict 4GB VRAM handoff (`evict_ollama_vram()` + `unload_cached_embedder()` before VLM, `keep_alive: 0` eviction after batch) and safe metadata fallback when VLM is offline.
-   - **Performance & Ignore Controls:** Prefers PyTorch CUDA FP16 (`torch.inference_mode()`) directly on GPU when cached locally (default `jinaai/jina-embeddings-v2-base-code`, optional override via `LOCAL_RAG_EMBED_MODEL`), skips portable runtimes (`python_embeded/`, `__pypackages__/`), and supports per-repo `.local_rag_ignore` files (same syntax as `.gitignore`).
-   - **Structured Telemetry (`telemetry.py`):** Logs per-stage timings (`scan_ms`, `vlm_ms`, `embed_ms`, `db_ms`, `embed_query_ms`, `score_ms`), dominant bottlenecks, and fallbacks to `data/localrag.log.jsonl` (5 MB auto-rotation, optional syslog forwarding via `LOCAL_RAG_SYSLOG_ADDR=host:port`).
+     - **Images (`.png`, `.jpg`, `.jpeg`, `.webp`) & Linked Markdown Images:** Captioned via local Ollama VLM (`qwen2.5vl:3b` default, override via `LOCAL_RAG_VLM_MODEL` — ready for `qwen3-vl:4b`, `gemma3:4b`, or `minicpm-v` with `think: false`, `768px` max resize, `128`-token cap, and `vlm_budget_seconds` time cap: `60s` CLI / `45s` MCP opt-in) under strict 4GB VRAM handoff (`evict_ollama_vram()` + `unload_cached_embedder()` before VLM, `keep_alive: 0` eviction after batch) and safe metadata fallback when VLM is offline or budget is reached.
+   - **Performance & Anti-Timeout Controls:** Prefers PyTorch CUDA FP16 (`torch.inference_mode()`) directly on GPU when cached locally (default `jinaai/jina-embeddings-v2-base-code`, optional override via `LOCAL_RAG_EMBED_MODEL`), keeps Stage 1 embedder warm across MCP `index` → `search` calls (`keep_embedder_warm=True`), defaults MCP `local_rag_index` / `local_rag_search` to `enable_vlm=False` to avoid client timeouts, skips portable runtimes (`python_embeded/`, `__pypackages__/`), and supports per-repo `.local_rag_ignore` files.
+   - **Structured Telemetry (`telemetry.py`):** Logs streaming `index_stage` checkpoints (`scan_done`, `vlm_progress`, `embed_start`) plus per-stage timings (`scan_ms`, `vlm_ms`, `embed_ms`, `db_ms`, `embed_query_ms`, `score_ms`), dominant bottlenecks, and fallbacks to `data/localrag.log.jsonl` (5 MB auto-rotation, optional syslog forwarding via `LOCAL_RAG_SYSLOG_ADDR=host:port`).
    - **Security Guards:** 25 MB binary size limit, zip-bomb & archive path-traversal validation for Office files, Pillow pixel-bomb limit, and repo-root containment for Markdown image paths.
    - **Storage & Sync:** Incremental SQLite **Schema v3** + FTS5 (`data/<repo_name>_<hash>.db`) storing `modality` (`code | doc | table | equation | image`) and `page` metadata, with SHA-256 change detection, git-fast incremental sync, and automatic sync on `search` (`auto_index=True`).
    - **Scoring:** Vectorized cosine similarity fused with SQLite FTS5 BM25 via Reciprocal Rank Fusion (RRF), lexical bonus, implementation-vs-docs tie-breaker (`Recall@1: 91.7%`, `Recall@3: 100.0%`, `MRR: 0.9583`), per-file diversification, and optional `modality` filtering.
@@ -81,8 +81,9 @@ Run from `your-directory/LocalRAG`:
 # 1. Check GPU, PyTorch CUDA, and Ollama model status
 python cli.py status
 
-# 2. Index a repository (incremental — caches vectors in data/)
+# 2. Index a repository (incremental — caches vectors in data/; use --no-vlm for fastest text/table indexing)
 python cli.py index "/path/to/your/repo"
+python cli.py index "/path/to/your/repo" --no-vlm
 
 # 3. Stage 1 Only: Fast semantic + hybrid search (optional --modality filter: code|doc|table|equation|image)
 python cli.py search "where are vector embeddings stored in SQLite?" --repo "/path/to/your/repo" --top-k 5
