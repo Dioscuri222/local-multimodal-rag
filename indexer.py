@@ -935,9 +935,15 @@ def search_repository(
     auto_index: bool = True,
     max_chunks_per_file: int = 2,
     modality: Optional[str] = None,
+    enable_vlm: bool = False,
 ) -> List[SearchHit]:
     if auto_index:
-        index_repository(repo_path, backend=backend, custom_db_path=custom_db_path)
+        index_repository(
+            repo_path,
+            backend=backend,
+            custom_db_path=custom_db_path,
+            enable_vlm=enable_vlm,
+        )
 
     db_path = get_repo_db_path(repo_path, custom_db_path)
     if not db_path.exists():
@@ -949,7 +955,11 @@ def search_repository(
         if _needs_schema_migration(conn):
             conn.close()
             index_repository(
-                repo_path, backend=backend, force_reindex=True, custom_db_path=custom_db_path
+                repo_path,
+                backend=backend,
+                force_reindex=True,
+                custom_db_path=custom_db_path,
+                enable_vlm=enable_vlm,
             )
             t_db0 = time.perf_counter()
             conn = sqlite3.connect(str(db_path), timeout=30.0)

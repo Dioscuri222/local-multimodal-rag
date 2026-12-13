@@ -29,6 +29,11 @@ TOOLS = [
                     "description": "Force full re-indexing ignoring cached file hashes.",
                     "default": False,
                 },
+                "enable_vlm": {
+                    "type": "boolean",
+                    "description": "Caption images via local Ollama VLM (default False to stay within MCP timeout; capped at 45s).",
+                    "default": False,
+                },
             },
             "required": ["repo_path"],
         },
@@ -197,7 +202,13 @@ def handle_tool_call(name: str, arguments: Dict[str, Any]) -> str:
     if name == "local_rag_index":
         repo_path = arguments["repo_path"]
         force = bool(arguments.get("force", False))
-        stats = index_repository(repo_path, force_reindex=force)
+        enable_vlm = bool(arguments.get("enable_vlm", False))
+        stats = index_repository(
+            repo_path,
+            force_reindex=force,
+            enable_vlm=enable_vlm,
+            vlm_budget_seconds=45.0,
+        )
         payload = dict(stats.__dict__)
         payload["coverage"] = compute_coverage(repo_path)
         return json.dumps(payload, indent=2)
@@ -207,7 +218,9 @@ def handle_tool_call(name: str, arguments: Dict[str, Any]) -> str:
         query = arguments["query"]
         top_k = int(arguments.get("top_k", 5))
         modality = arguments.get("modality")
-        hits = search_repository(repo_path, query=query, top_k=top_k, modality=modality)
+        hits = search_repository(
+            repo_path, query=query, top_k=top_k, modality=modality, enable_vlm=False
+        )
         lines = []
         for idx, h in enumerate(hits, 1):
             sym_part = f" [{h.symbol}]" if h.symbol else ""
@@ -227,7 +240,7 @@ def handle_tool_call(name: str, arguments: Dict[str, Any]) -> str:
         repo_path = arguments["repo_path"]
         query = arguments["query"]
         top_k = int(arguments.get("top_k", 5))
-        hits = search_repository(repo_path, query=query, top_k=top_k)
+        hits = search_repository(repo_path, query=query, top_k=top_k, enable_vlm=False)
         summary = summarize_search_hits(query=query, hits=hits)
         refs = "\n".join(
             f"- `{h.file_path}:{h.start_line}-{h.end_line}` (score={h.hybrid_score})"
