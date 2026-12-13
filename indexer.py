@@ -636,6 +636,7 @@ def index_repository(
     batch_size: int = 16,
     enable_vlm: bool = True,
     vlm_budget_seconds: Optional[float] = 60.0,
+    keep_embedder_warm: bool = False,
 ) -> IndexStats:
     t0 = time.perf_counter()
     root = Path(repo_path).resolve()
@@ -644,7 +645,7 @@ def index_repository(
 
     db_path = get_repo_db_path(str(root), custom_db_path)
     conn = sqlite3.connect(str(db_path), timeout=30.0)
-    embedder = JinaCodeEmbedder(backend=backend)
+    embedder = _get_cached_embedder(backend) if keep_embedder_warm else JinaCodeEmbedder(backend=backend)
     sync_mode = "full-sha256"
 
     try:
@@ -861,7 +862,8 @@ def index_repository(
         total_chunks_in_db = conn.execute("SELECT COUNT(*) FROM chunks;").fetchone()[0]
     finally:
         conn.close()
-        embedder.unload()
+        if not keep_embedder_warm:
+            embedder.unload()
 
     unchanged_count = max(0, total_files_in_db - len(changed_files))
     elapsed = round(time.perf_counter() - t0, 2)
@@ -981,6 +983,7 @@ def search_repository(
             backend=backend,
             custom_db_path=custom_db_path,
             enable_vlm=enable_vlm,
+            keep_embedder_warm=True,
         )
 
     db_path = get_repo_db_path(repo_path, custom_db_path)
@@ -998,6 +1001,7 @@ def search_repository(
                 force_reindex=True,
                 custom_db_path=custom_db_path,
                 enable_vlm=enable_vlm,
+                keep_embedder_warm=True,
             )
             t_db0 = time.perf_counter()
             conn = sqlite3.connect(str(db_path), timeout=30.0)

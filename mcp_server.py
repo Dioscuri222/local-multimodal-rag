@@ -208,6 +208,7 @@ def handle_tool_call(name: str, arguments: Dict[str, Any]) -> str:
             force_reindex=force,
             enable_vlm=enable_vlm,
             vlm_budget_seconds=45.0,
+            keep_embedder_warm=True,
         )
         payload = dict(stats.__dict__)
         payload["coverage"] = compute_coverage(repo_path)
