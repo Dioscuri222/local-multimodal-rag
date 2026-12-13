@@ -42,6 +42,7 @@ def get_http_session() -> requests.Session:
 def evict_ollama_vram(
     ollama_url: str = OLLAMA_BASE_URL,
     session: Optional[requests.Session] = None,
+    wait_seconds: float = 2.0,
 ) -> List[str]:
     """Unload any models currently held in Ollama VRAM so Stage 1 CUDA/VLM has full headroom."""
     sess = session or get_http_session()
@@ -62,6 +63,16 @@ def evict_ollama_vram(
                 evicted.append(name)
             except Exception:
                 pass
+        if evicted and wait_seconds > 0:
+            deadline = time.perf_counter() + wait_seconds
+            while time.perf_counter() < deadline:
+                try:
+                    check = sess.get(f"{base}/api/ps", timeout=2)
+                    if check.status_code == 200 and not check.json().get("models"):
+                        break
+                except Exception:
+                    break
+                time.sleep(0.15)
     except Exception:
         pass
     return evicted

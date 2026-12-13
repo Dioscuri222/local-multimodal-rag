@@ -541,7 +541,7 @@ def parse_xlsx_file(
 
 def prepare_image_base64(
     image_source: Union[Path, bytes],
-    max_dim: int = 1024,
+    max_dim: int = 768,
     max_pixels: int = MAX_IMAGE_PIXELS,
 ) -> Tuple[str, Tuple[int, int]]:
     """Validate, downscale if needed, and encode an image as JPEG base64."""
@@ -681,7 +681,7 @@ def caption_images_batch(
                         "stream": False,
                         "think": False,
                         "keep_alive": "2m",
-                        "options": {"temperature": 0.1, "num_predict": 256},
+                        "options": {"temperature": 0.1, "num_predict": 128},
                     },
                     timeout=timeout,
                 )

@@ -24,16 +24,16 @@ class TestVLMCaptioner(unittest.TestCase):
     def test_prepare_image_base64_resizes_large_image(self):
         with tempfile.TemporaryDirectory() as tmp:
             p = self._make_png(Path(tmp) / "wide.png", size=(2000, 1000))
-            b64, orig_size = prepare_image_base64(p, max_dim=1024)
+            b64, orig_size = prepare_image_base64(p)
             self.assertEqual(orig_size, (2000, 1000))
             self.assertTrue(len(b64) > 50)
 
-            # Decode and verify resized dimensions <= 1024
+            # Decode and verify default resized dimensions <= 768
             import base64
 
             raw = base64.b64decode(b64)
             with Image.open(io.BytesIO(raw)) as resized:
-                self.assertLessEqual(max(resized.size), 1024)
+                self.assertLessEqual(max(resized.size), 768)
 
     def test_caption_images_batch_enforces_vram_handoff_order(self):
         events = []

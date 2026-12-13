@@ -15,9 +15,12 @@ class TestVramAndGpuPriority(unittest.TestCase):
                 {"name": "qwen2.5vl:3b"},
             ]
         }
+        empty_resp = MagicMock()
+        empty_resp.status_code = 200
+        empty_resp.json.return_value = {"models": []}
         gen_resp = MagicMock()
         gen_resp.status_code = 200
-        session.get.return_value = ps_resp
+        session.get.side_effect = [ps_resp, empty_resp]
         session.post.return_value = gen_resp
 
         evicted = evict_ollama_vram(session=session)
@@ -27,6 +30,8 @@ class TestVramAndGpuPriority(unittest.TestCase):
             payload = call.kwargs["json"]
             self.assertEqual(payload["keep_alive"], 0)
             self.assertEqual(payload["prompt"], "")
+        # Should re-poll /api/ps to confirm VRAM release
+        self.assertGreaterEqual(session.get.call_count, 2)
 
     def test_auto_backend_prefers_torch_when_cuda_available(self):
         emb = JinaCodeEmbedder(backend="auto")
