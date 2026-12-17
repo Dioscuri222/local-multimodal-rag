@@ -457,6 +457,16 @@ def init_db(conn: sqlite3.Connection) -> None:
     conn.execute("CREATE INDEX IF NOT EXISTS idx_chunks_modality ON chunks(modality);")
     conn.execute(
         """
+        CREATE TABLE IF NOT EXISTS vlm_cache (
+            cache_key TEXT PRIMARY KEY,
+            model TEXT NOT NULL,
+            caption TEXT NOT NULL,
+            created_at REAL NOT NULL
+        );
+        """
+    )
+    conn.execute(
+        """
         CREATE VIRTUAL TABLE IF NOT EXISTS chunks_fts USING fts5(
             chunk_id UNINDEXED,
             file_path,
@@ -775,6 +785,7 @@ def index_repository(
                     unload_embedder_fn=unload_cached_embedder,
                     budget_seconds=vlm_budget_seconds,
                     on_progress=_log_vlm_progress,
+                    cache_conn=conn,
                 )
                 vlm_ms = (time.perf_counter() - t_vlm0) * 1000.0
                 for c, cap in zip(img_chunks, captions):

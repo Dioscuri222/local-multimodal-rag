@@ -95,7 +95,7 @@ class TestVLMCaptioner(unittest.TestCase):
             self.assertEqual(session.post.call_count, 1)
 
     def test_parse_image_file_fallback_without_vlm(self):
-        self.assertEqual(DEFAULT_VLM_MODEL, "qwen2.5vl:3b")
+        self.assertEqual(DEFAULT_VLM_MODEL, "qwen3-vl:4b")
         with tempfile.TemporaryDirectory() as tmp:
             p = self._make_png(Path(tmp) / "system_flow.png", size=(320, 240))
             chunk = parse_image_file(p, "docs/system_flow.png", "himg", caption=None, alt="System Flow")
@@ -103,6 +103,59 @@ class TestVLMCaptioner(unittest.TestCase):
             self.assertIn("system_flow.png", chunk.content)
             self.assertIn("320x240", chunk.content)
             self.assertIn("System Flow", chunk.content)
+
+    def test_caption_images_batch_uses_sqlite_vlm_cache_and_kv_options(self):
+        import sqlite3
+        from indexer import init_db
+
+        calls = []
+
+        def fake_unload_embedder():
+            calls.append("unload_embedder")
+
+        def fake_post(url, json=None, timeout=None):
+            calls.append(json)
+            resp = MagicMock()
+            resp.status_code = 200
+            resp.json.return_value = {"response": "Cached diagram caption."}
+            return resp
+
+        session = MagicMock()
+        session.post.side_effect = fake_post
+
+        with tempfile.TemporaryDirectory() as tmp:
+            conn = sqlite3.connect(":memory:")
+            init_db(conn)
+            p1 = self._make_png(Path(tmp) / "diagram.png", size=(128, 128))
+
+            # First run: cache miss -> calls Ollama with static system + num_ctx=2048
+            first = caption_images_batch(
+                [{"image_source": p1, "context": "Architecture"}],
+                model="qwen3-vl:4b",
+                unload_embedder_fn=fake_unload_embedder,
+                session=session,
+                cache_conn=conn,
+            )
+            self.assertEqual(first, ["Cached diagram caption."])
+            gen_calls = [c for c in calls if isinstance(c, dict) and c.get("prompt") != ""]
+            self.assertEqual(len(gen_calls), 1)
+            self.assertIn("system", gen_calls[0])
+            self.assertEqual(gen_calls[0]["options"]["num_ctx"], 2048)
+            self.assertEqual(gen_calls[0]["options"]["num_predict"], 256)
+            self.assertEqual(gen_calls[0]["keep_alive"], "2m")
+
+            # Second run: cache hit -> 0 Ollama calls, 0 embedder unloads
+            calls.clear()
+            second = caption_images_batch(
+                [{"image_source": p1, "context": "Architecture"}],
+                model="qwen3-vl:4b",
+                unload_embedder_fn=fake_unload_embedder,
+                session=session,
+                cache_conn=conn,
+            )
+            self.assertEqual(second, ["Cached diagram caption."])
+            self.assertEqual(calls, [])
+            conn.close()
 
 
 if __name__ == "__main__":

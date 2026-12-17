@@ -1,4 +1,5 @@
 import base64
+import hashlib
 import io
 import os
 import re
@@ -11,7 +12,11 @@ import requests
 
 from scanner import CodeChunk
 
-DEFAULT_VLM_MODEL = os.environ.get("LOCAL_RAG_VLM_MODEL", "qwen2.5vl:3b")
+DEFAULT_VLM_MODEL = os.environ.get("LOCAL_RAG_VLM_MODEL", "qwen3-vl:4b")
+_VLM_SYSTEM_PROMPT = (
+    "You describe technical images concisely for search indexing. "
+    "Include visible text, chart metrics, diagram labels, and layout. /no_think"
+)
 OLLAMA_BASE_URL = "http://127.0.0.1:11434"
 MAX_BINARY_FILE_BYTES = 25 * 1024 * 1024
 MAX_ZIP_UNCOMPRESSED_BYTES = 100 * 1024 * 1024
@@ -620,6 +625,38 @@ def extract_pdf_image_bytes(pdf_path: Path, xref: int) -> Optional[bytes]:
         return None
 
 
+def _compute_vlm_cache_key(model: str, b64_payload: str) -> str:
+    return hashlib.sha256(f"{model}\0{b64_payload}".encode("ascii")).hexdigest()
+
+
+def _get_cached_vlm_caption(cache_conn: Any, cache_key: str) -> Optional[str]:
+    try:
+        row = cache_conn.execute(
+            "SELECT caption FROM vlm_cache WHERE cache_key = ?;",
+            (cache_key,),
+        ).fetchone()
+        return str(row[0]) if row and row[0] else None
+    except Exception:
+        return None
+
+
+def _put_cached_vlm_caption(cache_conn: Any, cache_key: str, model: str, caption: str) -> None:
+    try:
+        cache_conn.execute(
+            """
+            INSERT INTO vlm_cache(cache_key, model, caption, created_at)
+            VALUES(?, ?, ?, ?)
+            ON CONFLICT(cache_key) DO UPDATE SET
+                model = excluded.model,
+                caption = excluded.caption,
+                created_at = excluded.created_at;
+            """,
+            (cache_key, model, caption, time.time()),
+        )
+    except Exception:
+        pass
+
+
 def caption_images_batch(
     items: List[Dict[str, Any]],
     model: Optional[str] = None,
@@ -629,13 +666,16 @@ def caption_images_batch(
     budget_seconds: Optional[float] = 60.0,
     on_progress: Optional[Callable[[int, int, float], None]] = None,
     session: Optional[requests.Session] = None,
+    cache_conn: Optional[Any] = None,
+    num_ctx: int = 2048,
 ) -> List[Optional[str]]:
     """
     Caption a batch of images with Ollama VLM under strict 4GB VRAM handoff:
-    1) unload embedder before first VLM call
-    2) disable thinking mode (ready for qwen3-vl / gemma3 / minicpm-v)
-    3) short-circuit immediately if Ollama is offline or VLM model is not pulled (404)
-    4) evict VLM (keep_alive=0) after batch completes
+    1) check SQLite vlm_cache first (0 ms cache hits, no VRAM swap if all hit)
+    2) unload embedder lazily before first uncached VLM call
+    3) static system prompt + keep_alive for KV cache prefix reuse, num_ctx capped
+    4) short-circuit immediately if Ollama is offline or VLM model is not pulled (404)
+    5) evict VLM (keep_alive=0) after batch completes
     """
     if not items:
         return []
@@ -644,9 +684,8 @@ def caption_images_batch(
     sess = session or _make_ollama_session()
     results: List[Optional[str]] = [None] * len(items)
     vlm_loaded = False
-
-    if unload_embedder_fn is not None:
-        unload_embedder_fn()
+    embedder_unloaded = False
+    cache_dirty = False
 
     t_start = time.perf_counter()
     try:
@@ -663,25 +702,42 @@ def caption_images_batch(
             except Exception:
                 continue
 
+            cache_key = _compute_vlm_cache_key(active_model, b64) if cache_conn is not None else None
+            if cache_key is not None:
+                cached = _get_cached_vlm_caption(cache_conn, cache_key)
+                if cached:
+                    results[idx] = cached
+                    if on_progress is not None:
+                        on_progress(idx + 1, len(items), (time.perf_counter() - t_start) * 1000.0)
+                    continue
+
+            if not embedder_unloaded and unload_embedder_fn is not None:
+                unload_embedder_fn()
+                embedder_unloaded = True
+
             context = (item.get("context") or "").strip()
             prompt = (
-                "Describe this image concisely for technical search indexing: "
-                "include visible text, chart metrics, diagram labels, and layout."
+                f"Surrounding document context:\n{context[:400]}"
+                if context
+                else "Describe this image."
             )
-            if context:
-                prompt += f"\nSurrounding document context:\n{context[:400]}"
 
             try:
                 resp = sess.post(
                     f"{ollama_url.rstrip('/')}/api/generate",
                     json={
                         "model": active_model,
+                        "system": _VLM_SYSTEM_PROMPT,
                         "prompt": prompt,
                         "images": [b64],
                         "stream": False,
                         "think": False,
                         "keep_alive": "2m",
-                        "options": {"temperature": 0.1, "num_predict": 128},
+                        "options": {
+                            "temperature": 0.1,
+                            "num_ctx": num_ctx,
+                            "num_predict": 256,
+                        },
                     },
                     timeout=timeout,
                 )
@@ -701,9 +757,17 @@ def caption_images_batch(
             text = strip_vlm_thinking(resp.json().get("response") or "")
             if text:
                 results[idx] = text
+                if cache_key is not None:
+                    _put_cached_vlm_caption(cache_conn, cache_key, active_model, text)
+                    cache_dirty = True
             if on_progress is not None:
                 on_progress(idx + 1, len(items), (time.perf_counter() - t_start) * 1000.0)
     finally:
+        if cache_dirty and cache_conn is not None:
+            try:
+                cache_conn.commit()
+            except Exception:
+                pass
         if vlm_loaded:
             unload_ollama_model(active_model, ollama_url=ollama_url, session=sess)
 
