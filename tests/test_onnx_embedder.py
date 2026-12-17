@@ -114,6 +114,48 @@ class TestOnnxEmbedder(unittest.TestCase):
 
         self.assertEqual(ort.InferenceSession.call_args.kwargs["providers"], providers)
 
+    def test_onnx_fp16_converts_loaded_model_proto(self):
+        ort = MagicMock()
+        ort.get_available_providers.return_value = ["CUDAExecutionProvider", "CPUExecutionProvider"]
+        session = MagicMock()
+        session.get_providers.return_value = ["CUDAExecutionProvider"]
+        ort.InferenceSession.return_value = session
+        transformers = MagicMock()
+        transformers.AutoTokenizer.from_pretrained.return_value = MagicMock()
+        onnx_mod = MagicMock()
+        loaded_proto = MagicMock(name="loaded_proto")
+        fp16_proto = MagicMock(name="fp16_proto")
+        onnx_mod.load.return_value = loaded_proto
+        float16_mod = MagicMock()
+        float16_mod.convert_float_to_float16.return_value = fp16_proto
+
+        with tempfile.TemporaryDirectory() as tmp:
+            model_dir = Path(tmp) / "jina_model"
+            model_dir.mkdir()
+            fp32_path = model_dir / "model.onnx"
+            fp32_path.touch()
+            with (
+                patch.dict(os.environ, {"LOCAL_RAG_ONNX_CACHE": tmp}),
+                patch.dict(
+                    "sys.modules",
+                    {
+                        "onnx": onnx_mod,
+                        "onnxruntime": ort,
+                        "onnxruntime.transformers": MagicMock(),
+                        "onnxruntime.transformers.float16": float16_mod,
+                        "transformers": transformers,
+                        "torch": MagicMock(),
+                    },
+                ),
+                patch("indexer.evict_ollama_vram"),
+            ):
+                embedder = JinaCodeEmbedder(backend="onnx-fp16", hf_model="jina/model")
+                embedder._init_onnx()
+
+        onnx_mod.load.assert_called_once_with(str(fp32_path))
+        float16_mod.convert_float_to_float16.assert_called_once_with(loaded_proto, keep_io_types=True)
+        onnx_mod.save.assert_called_once_with(fp16_proto, str(model_dir / "model-fp16.onnx"))
+
 
 if __name__ == "__main__":
     unittest.main()

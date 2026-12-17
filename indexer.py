@@ -324,9 +324,11 @@ class JinaCodeEmbedder:
                     self.active_backend = None
                     self.device = original_device
             if quantization == "fp16":
+                import onnx
                 from onnxruntime.transformers.float16 import convert_float_to_float16
 
-                convert_float_to_float16(str(fp32_path), str(quantized_path), keep_io_types=True)
+                fp16_model = convert_float_to_float16(onnx.load(str(fp32_path)), keep_io_types=True)
+                onnx.save(fp16_model, str(quantized_path))
             else:
                 from onnxruntime.quantization import QuantType, quantize_dynamic
 
