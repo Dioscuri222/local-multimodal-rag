@@ -139,7 +139,8 @@ class JinaCodeEmbedder:
     """
     Hybrid Jina Code Embedder supporting:
     1. PyTorch + Transformers (`jinaai/jina-embeddings-v2-base-code`) on CUDA FP16 / CPU
-    2. Ollama `/api/embed` (`unclemusclez/jina-embeddings-v2-base-code`)
+    2. ONNX Runtime with FP16 on CUDA or dynamic INT8 on CPU
+    3. Ollama `/api/embed` (`unclemusclez/jina-embeddings-v2-base-code`)
     Automatically releases VRAM after encoding so Stage 2 LLM has maximum headroom on 4GB GPUs.
     """
 
@@ -151,13 +152,14 @@ class JinaCodeEmbedder:
         ollama_url: str = OLLAMA_BASE_URL,
         device: Optional[str] = None,
     ):
-        self.backend = backend  # "auto", "torch", or "ollama"
+        self.backend = backend  # auto, torch, onnx[-fp16|-int8], ollama, or hash
         self.hf_model = hf_model
         self.ollama_model = ollama_model
         self.ollama_url = ollama_url.rstrip("/")
         self.device = device
         self._tokenizer = None
         self._model = None
+        self._onnx_session = None
         self.active_backend: Optional[str] = None
 
     def _is_ollama_model_available(self) -> bool:
@@ -281,6 +283,137 @@ class JinaCodeEmbedder:
                 vecs[row_idx] /= norm
         return vecs
 
+    def _init_onnx(self) -> None:
+        import torch
+        import onnxruntime as ort
+        from transformers import AutoTokenizer
+
+        available = ort.get_available_providers()
+        cuda_available = "CUDAExecutionProvider" in available and self.device != "cpu"
+        quantization = self.backend.removeprefix("onnx-") if self.backend.startswith("onnx-") else None
+        if quantization is None:
+            quantization = "fp16" if cuda_available else "int8"
+        if quantization not in {"fp16", "int8"}:
+            raise ValueError(f"Unsupported ONNX quantization: {quantization}")
+        if quantization == "fp16" and not cuda_available:
+            raise RuntimeError("ONNX FP16 requires CUDAExecutionProvider; use backend='onnx-int8' on CPU")
+
+        if quantization == "fp16":
+            evict_ollama_vram(self.ollama_url)
+
+        model_key = re.sub(r"[^a-zA-Z0-9_.-]", "_", self.hf_model)
+        default_cache = Path.home() / ".cache" / "local_rag" / "onnx"
+        cache_root = Path(os.environ.get("LOCAL_RAG_ONNX_CACHE", default_cache))
+        model_dir = cache_root / model_key
+        model_dir.mkdir(parents=True, exist_ok=True)
+        fp32_path = model_dir / "model.onnx"
+        quantized_path = model_dir / f"model-{quantization}.onnx"
+
+        self._tokenizer = AutoTokenizer.from_pretrained(
+            self.hf_model, trust_remote_code=True, local_files_only=True
+        )
+        if not quantized_path.is_file():
+            if not fp32_path.is_file():
+                original_device = self.device
+                self.device = "cpu"
+                try:
+                    self._init_torch()
+                    self._export_onnx(fp32_path, torch)
+                finally:
+                    self._model = None
+                    self.active_backend = None
+                    self.device = original_device
+            if quantization == "fp16":
+                import onnx
+                from onnxruntime.transformers.float16 import convert_float_to_float16
+
+                fp16_model = convert_float_to_float16(onnx.load(str(fp32_path)), keep_io_types=True)
+                onnx.save(fp16_model, str(quantized_path))
+            else:
+                from onnxruntime.quantization import QuantType, quantize_dynamic
+
+                quantize_dynamic(
+                    str(fp32_path),
+                    str(quantized_path),
+                    weight_type=QuantType.QInt8,
+                    op_types_to_quantize=["MatMul", "Gemm"],
+                )
+
+        if quantization == "fp16":
+            providers = ["CUDAExecutionProvider", "CPUExecutionProvider"]
+        else:
+            providers = ["CPUExecutionProvider"]
+        self._onnx_session = ort.InferenceSession(str(quantized_path), providers=providers)
+        provider = self._onnx_session.get_providers()[0]
+        self.active_backend = f"onnx-{quantization} ({self.hf_model}; {provider})"
+
+    def _export_onnx(self, path: Path, torch) -> None:
+        class EmbeddingModel(torch.nn.Module):
+            def __init__(self, model):
+                super().__init__()
+                self.model = model
+
+            def forward(self, input_ids, attention_mask, token_type_ids):
+                return self.model(
+                    input_ids=input_ids,
+                    attention_mask=attention_mask,
+                    token_type_ids=token_type_ids,
+                )[0]
+
+        self._model.eval()
+        sample = self._tokenizer(
+            ["onnx export"], padding=True, truncation=True, max_length=16, return_tensors="pt"
+        )
+        input_ids = sample["input_ids"].to(self.device)
+        attention_mask = sample["attention_mask"].to(self.device)
+        token_type_ids = sample.get("token_type_ids", torch.zeros_like(input_ids)).to(self.device)
+        torch.onnx.export(
+            EmbeddingModel(self._model),
+            (input_ids, attention_mask, token_type_ids),
+            str(path),
+            input_names=["input_ids", "attention_mask", "token_type_ids"],
+            output_names=["last_hidden_state"],
+            dynamic_axes={
+                "input_ids": {0: "batch", 1: "sequence"},
+                "attention_mask": {0: "batch", 1: "sequence"},
+                "token_type_ids": {0: "batch", 1: "sequence"},
+                "last_hidden_state": {0: "batch", 1: "sequence"},
+            },
+            opset_version=17,
+            dynamo=False,
+        )
+
+    def _encode_onnx(self, texts: List[str], batch_size: int = 16) -> np.ndarray:
+        all_vecs: List[np.ndarray] = []
+        input_names = {item.name for item in self._onnx_session.get_inputs()}
+        for i in range(0, len(texts), batch_size):
+            batch = texts[i : i + batch_size]
+            encoded = self._tokenizer(
+                batch, padding=True, truncation=True, max_length=1024, return_tensors="np"
+            )
+            input_ids = np.asarray(encoded["input_ids"], dtype=np.int64)
+            attention_mask = np.asarray(encoded["attention_mask"], dtype=np.int64)
+            feed = {"input_ids": input_ids, "attention_mask": attention_mask}
+            if "token_type_ids" in input_names:
+                token_type_ids = encoded.get("token_type_ids", np.zeros_like(input_ids))
+                feed["token_type_ids"] = np.asarray(token_type_ids, dtype=np.int64)
+
+            token_embeddings = np.asarray(self._onnx_session.run(None, feed)[0], dtype=np.float32)
+            if (
+                token_embeddings.ndim != 3
+                or token_embeddings.shape[:2] != attention_mask.shape
+                or token_embeddings.shape[2] != 768
+            ):
+                raise ValueError(
+                    f"ONNX model returned shape {token_embeddings.shape}; expected [batch, sequence, 768]"
+                )
+            mask = attention_mask[..., None].astype(np.float32)
+            pooled = (token_embeddings * mask).sum(axis=1) / np.maximum(mask.sum(axis=1), 1e-9)
+            norms = np.linalg.norm(pooled, axis=1, keepdims=True)
+            normalized = pooled / np.maximum(norms, 1e-12)
+            all_vecs.append(normalized.astype(np.float32))
+        return np.vstack(all_vecs) if all_vecs else np.zeros((0, 768), dtype=np.float32)
+
     def _ensure_ready(self) -> None:
         if self.active_backend is not None:
             return
@@ -296,6 +429,17 @@ class JinaCodeEmbedder:
         if self.backend == "torch":
             evict_ollama_vram(self.ollama_url)
             self._init_torch()
+            return
+
+        if self.backend == "onnx" or self.backend in {"onnx-fp16", "onnx-int8"}:
+            try:
+                self._init_onnx()
+            except Exception as exc:
+                self._onnx_session = None
+                self._tokenizer = None
+                self._model = None
+                self._init_torch()
+                self.active_backend = f"{self.active_backend} (ONNX fallback: {exc})"
             return
 
         # In auto mode, prefer PyTorch CUDA FP16 directly on GPU if cached locally
@@ -378,9 +522,15 @@ class JinaCodeEmbedder:
             return self._encode_ollama(texts, batch_size=max(batch_size, 32))
         if self.active_backend.startswith("lexical-hash"):
             return self._encode_lexical_hash(texts)
+        if self.active_backend.startswith("onnx-"):
+            return self._encode_onnx(texts, batch_size=batch_size)
         return self._encode_torch(texts, batch_size=batch_size)
 
     def unload(self) -> None:
+        self._onnx_session = None
+        if self._tokenizer is not None:
+            self._tokenizer = None
+            self.active_backend = None
         if self._model is not None:
             del self._model
             del self._tokenizer

@@ -44,6 +44,7 @@ A **100% local codebase & multimodal document indexing tool** that maps reposito
      - **Office (`.docx`, `.pptx`, `.xlsx`):** Paragraphs, slide-numbered text/tables, and sheet-numbered tables with row/column caps.
      - **Images (`.png`, `.jpg`, `.jpeg`, `.webp`) & Linked Markdown Images:** Captioned via local Ollama VLM (`qwen3-vl:4b` default, override via `LOCAL_RAG_VLM_MODEL` — supports `qwen3-vl:4b`, `gemma3:4b`, or `minicpm-v` with `think: false`, `768px` max resize, `num_ctx: 2048`, `512`-token cap, static system-prompt KV reuse, SQLite `vlm_cache` image-hash deduplication, and `vlm_budget_seconds` time cap: `60s` CLI / `45s` MCP opt-in) under strict 4GB VRAM handoff (`evict_ollama_vram()` + `unload_cached_embedder()` lazily on cache miss, `keep_alive: 0` eviction after batch) and safe metadata fallback when VLM is offline or budget is reached.
    - **Performance & Anti-Timeout Controls:** Prefers PyTorch CUDA FP16 (`torch.inference_mode()`) directly on GPU when cached locally (default `jinaai/jina-embeddings-v2-base-code`, optional override via `LOCAL_RAG_EMBED_MODEL`), keeps Stage 1 embedder warm across MCP `index` → `search` calls (`keep_embedder_warm=True`), defaults MCP `local_rag_index` / `local_rag_search` to `enable_vlm=False` to avoid client timeouts, skips portable runtimes (`python_embeded/`, `__pypackages__/`), and supports per-repo `.local_rag_ignore` files.
+   - **Optional ONNX Embedder:** Select `--backend onnx` to use ONNX Runtime (FP16 with CUDA, dynamic INT8 with CPU); explicit `onnx-fp16` and `onnx-int8` variants are also available. ONNX graphs are exported from the locally cached Hugging Face model and stored under `~/.cache/local_rag/onnx` (override with `LOCAL_RAG_ONNX_CACHE`). If ONNX Runtime, export, or provider initialization is unavailable, the embedder falls back to PyTorch. The returned embedding remains 768-dimensional and L2-normalized.
    - **Structured Telemetry (`telemetry.py`):** Logs streaming `index_stage` checkpoints (`scan_done`, `vlm_progress`, `embed_start`) plus per-stage timings (`scan_ms`, `vlm_ms`, `embed_ms`, `db_ms`, `embed_query_ms`, `score_ms`), dominant bottlenecks, and fallbacks to `data/localrag.log.jsonl` (5 MB auto-rotation, optional syslog forwarding via `LOCAL_RAG_SYSLOG_ADDR=host:port`).
    - **Security Guards:** 25 MB binary size limit, zip-bomb & archive path-traversal validation for Office files, Pillow pixel-bomb limit, and repo-root containment for Markdown image paths.
    - **Storage & Sync:** Incremental SQLite **Schema v3** + FTS5 (`data/<repo_name>_<hash>.db`) storing `modality` (`code | doc | table | equation | image`) and `page` metadata, with SHA-256 change detection, git-fast incremental sync, and automatic sync on `search` (`auto_index=True`).
@@ -64,6 +65,10 @@ A **100% local codebase & multimodal document indexing tool** that maps reposito
 git clone https://github.com/Dioscuri222/local-multimodal-rag.git
 cd local-multimodal-rag
 pip install -r requirements.txt
+
+# Optional ONNX CPU or CUDA runtime (install only one runtime package)
+pip install onnx onnxruntime
+# For CUDA, use a compatible onnxruntime-gpu build instead of onnxruntime.
 
 # Pull local embedding, summarizer, and optional VLM models in Ollama
 ollama pull unclemusclez/jina-embeddings-v2-base-code
@@ -89,6 +94,7 @@ python cli.py status
 # 2. Index a repository (incremental — caches vectors in data/; use --no-vlm for fastest text/table indexing)
 python cli.py index "/path/to/your/repo"
 python cli.py index "/path/to/your/repo" --no-vlm
+python cli.py index "/path/to/your/repo" --backend onnx
 
 # 3. Stage 1 Only: Fast semantic + hybrid search (optional --modality filter: code|doc|table|equation|image)
 python cli.py search "where are vector embeddings stored in SQLite?" --repo "/path/to/your/repo" --top-k 5
@@ -105,6 +111,7 @@ python cli.py coverage "/path/to/your/repo"
 
 # 7. Measure real retrieval accuracy against a labeled golden set
 python cli.py eval "/path/to/your/repo" --verbose
+python cli.py eval "/path/to/your/repo" --backend onnx-int8
 
 # 8. Manage cached index databases
 python cli.py cache list
