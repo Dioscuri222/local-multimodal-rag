@@ -141,7 +141,7 @@ class TestVLMCaptioner(unittest.TestCase):
             self.assertEqual(len(gen_calls), 1)
             self.assertIn("system", gen_calls[0])
             self.assertEqual(gen_calls[0]["options"]["num_ctx"], 2048)
-            self.assertEqual(gen_calls[0]["options"]["num_predict"], 256)
+            self.assertEqual(gen_calls[0]["options"]["num_predict"], 512)
             self.assertEqual(gen_calls[0]["keep_alive"], "2m")
 
             # Second run: cache hit -> 0 Ollama calls, 0 embedder unloads

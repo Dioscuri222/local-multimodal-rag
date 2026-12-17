@@ -736,7 +736,7 @@ def caption_images_batch(
                         "options": {
                             "temperature": 0.1,
                             "num_ctx": num_ctx,
-                            "num_predict": 256,
+                            "num_predict": 512,
                         },
                     },
                     timeout=timeout,
