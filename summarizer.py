@@ -1,3 +1,4 @@
+import os
 import re
 from pathlib import Path
 from typing import Dict, List, Optional
@@ -7,7 +8,7 @@ import requests
 from indexer import OLLAMA_BASE_URL, SearchHit, get_http_session, unload_cached_embedder
 from scanner import RepoScanResult, scan_repository
 
-DEFAULT_OLLAMA_LLM = "qwen3.5-4b-code:latest"
+DEFAULT_OLLAMA_LLM = os.environ.get("LOCAL_RAG_LLM_MODEL", "hf.co/unsloth/Qwen3.5-4B-GGUF:Q4_K_M")
 
 
 def strip_thinking_tags(text: str) -> str:
@@ -28,10 +29,12 @@ def resolve_ollama_model(
             if preferred in models:
                 return preferred
             for m in models:
-                if "qwen3.5-4b-code" in m.lower():
+                low = m.lower()
+                if "qwen3.5-4b" in low and "-vl" not in low:
                     return m
             for m in models:
-                if "qwen3.5" in m.lower() or "qwen3" in m.lower():
+                low = m.lower()
+                if ("qwen3.5" in low or "qwen3" in low) and "-vl" not in low:
                     return m
             if models:
                 return models[0]
@@ -59,6 +62,7 @@ def call_ollama_chat(
         ],
         "stream": False,
         "think": False,
+        "keep_alive": "2m",
         "options": {
             "num_ctx": num_ctx,
             "num_predict": max_tokens,

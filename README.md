@@ -29,7 +29,7 @@ A **100% local codebase & multimodal document indexing tool** that maps reposito
 > **Portfolio Guideline**
 > - *The Problem: AI coding assistants burn through cloud tokens and risk exposing private code/documents when scanning entire repositories from scratch, while heavy local LLMs and multimodal pipelines fail on entry-level laptops (4GB VRAM).*
 > - *Real-World Scenario: Imagine onboarding onto an unfamiliar repo containing 200+ source files alongside PDF specs, Excel benchmarks, PowerPoint decks, and architecture diagrams on a 4GB VRAM laptop. Instead of feeding raw files into cloud APIs, `LocaMultimodallRAG` indexes both code and multimodal documents into a single SQLite v3 + FTS5 database, uses hybrid search (Jina Code Embeddings + BM25 fused via RRF with `modality` and `page` metadata) to pinpoint exact functions, tables, equations, or pages, and hands only those snippets to the coding agent via MCP (`local_rag_search` + `local_rag_read_range`).*
-> - *Key Engineering Highlights: AST/brace-aware code chunking, zip-bomb/pixel-bomb-guarded multimodal parsers (`PyMuPDF`, `python-docx`, `python-pptx`, `openpyxl`, `Pillow`), Markdown table & LaTeX `$$...$$` extraction, strict 4GB VRAM handoff across Ollama VLM (`qwen2.5vl:3b`), Jina embedder, and `Qwen3.5-4B Q4_K_M`, SHA-256 + `git diff` incremental auto-sync, optional PyO3 Rust accelerator (`1.52x` faster scan / `~27%` faster cosine scoring), and deterministic coverage + golden-set evaluation.*
+> - *Key Engineering Highlights: AST/brace-aware code chunking, zip-bomb/pixel-bomb-guarded multimodal parsers (`PyMuPDF`, `python-docx`, `python-pptx`, `openpyxl`, `Pillow`), Markdown table & LaTeX `$$...$$` extraction, strict 4GB VRAM handoff across Ollama VLM (`qwen3-vl:4b`), Jina embedder, and `Qwen3.5-4B-GGUF:Q4_K_M`, SHA-256 + `git diff` incremental auto-sync, SQLite VLM image-hash cache + KV cache tuning, optional PyO3 Rust accelerator (`1.52x` faster scan / `~27%` faster cosine scoring), and deterministic coverage + golden-set evaluation.*
 
 ---
 
@@ -42,7 +42,7 @@ A **100% local codebase & multimodal document indexing tool** that maps reposito
    - **Multimodal Documents:**
      - **PDF (`.pdf`):** Page-numbered text (`modality="doc"`), structured Markdown tables via `PyMuPDF` `find_tables()` (`modality="table"`), LaTeX blocks (`modality="equation"`), and embedded PDF image extraction (`xref`) enriched via VLM.
      - **Office (`.docx`, `.pptx`, `.xlsx`):** Paragraphs, slide-numbered text/tables, and sheet-numbered tables with row/column caps.
-     - **Images (`.png`, `.jpg`, `.jpeg`, `.webp`) & Linked Markdown Images:** Captioned via local Ollama VLM (`qwen2.5vl:3b` default, override via `LOCAL_RAG_VLM_MODEL` — ready for `qwen3-vl:4b`, `gemma3:4b`, or `minicpm-v` with `think: false`, `768px` max resize, `128`-token cap, and `vlm_budget_seconds` time cap: `60s` CLI / `45s` MCP opt-in) under strict 4GB VRAM handoff (`evict_ollama_vram()` + `unload_cached_embedder()` before VLM, `keep_alive: 0` eviction after batch) and safe metadata fallback when VLM is offline or budget is reached.
+     - **Images (`.png`, `.jpg`, `.jpeg`, `.webp`) & Linked Markdown Images:** Captioned via local Ollama VLM (`qwen3-vl:4b` default, override via `LOCAL_RAG_VLM_MODEL` — supports `qwen3-vl:4b`, `gemma3:4b`, or `minicpm-v` with `think: false`, `768px` max resize, `num_ctx: 2048`, `256`-token cap, static system-prompt KV reuse, SQLite `vlm_cache` image-hash deduplication, and `vlm_budget_seconds` time cap: `60s` CLI / `45s` MCP opt-in) under strict 4GB VRAM handoff (`evict_ollama_vram()` + `unload_cached_embedder()` lazily on cache miss, `keep_alive: 0` eviction after batch) and safe metadata fallback when VLM is offline or budget is reached.
    - **Performance & Anti-Timeout Controls:** Prefers PyTorch CUDA FP16 (`torch.inference_mode()`) directly on GPU when cached locally (default `jinaai/jina-embeddings-v2-base-code`, optional override via `LOCAL_RAG_EMBED_MODEL`), keeps Stage 1 embedder warm across MCP `index` → `search` calls (`keep_embedder_warm=True`), defaults MCP `local_rag_index` / `local_rag_search` to `enable_vlm=False` to avoid client timeouts, skips portable runtimes (`python_embeded/`, `__pypackages__/`), and supports per-repo `.local_rag_ignore` files.
    - **Structured Telemetry (`telemetry.py`):** Logs streaming `index_stage` checkpoints (`scan_done`, `vlm_progress`, `embed_start`) plus per-stage timings (`scan_ms`, `vlm_ms`, `embed_ms`, `db_ms`, `embed_query_ms`, `score_ms`), dominant bottlenecks, and fallbacks to `data/localrag.log.jsonl` (5 MB auto-rotation, optional syslog forwarding via `LOCAL_RAG_SYSLOG_ADDR=host:port`).
    - **Security Guards:** 25 MB binary size limit, zip-bomb & archive path-traversal validation for Office files, Pillow pixel-bomb limit, and repo-root containment for Markdown image paths.
@@ -51,7 +51,7 @@ A **100% local codebase & multimodal document indexing tool** that maps reposito
 
 2. **Stage 2 — Local Summarizer (`summarizer.py`)**
    - **Runtime:** Ollama (`http://127.0.0.1:11434`)
-   - **Model:** `qwen3.5-4b-code:latest` / `hf.co/unsloth/Qwen3.5-4B-GGUF:Q4_K_M` (~2.7 GB VRAM footprint, configured with `think: false`, `num_ctx: 4096`, and context-budget guarding).
+   - **Model:** `hf.co/unsloth/Qwen3.5-4B-GGUF:Q4_K_M` (override via `LOCAL_RAG_LLM_MODEL`, configured with `think: false`, `num_ctx: 4096`, `keep_alive: "2m"`, and context-budget guarding).
    - **Capabilities:**
      - Synthesize concise answers with exact file, line, modality, and page citations from Stage 1 search hits (`ask`), with distinct handling for offline vs timeout errors.
      - Generate a comprehensive `PROJECT_MAP.md` summarizing repository architecture and entry points (`map`).
@@ -68,7 +68,12 @@ pip install -r requirements.txt
 # Pull local embedding, summarizer, and optional VLM models in Ollama
 ollama pull unclemusclez/jina-embeddings-v2-base-code
 ollama pull hf.co/unsloth/Qwen3.5-4B-GGUF:Q4_K_M
-ollama pull qwen2.5vl:3b   # Optional: local VLM for image captioning (override via LOCAL_RAG_VLM_MODEL)
+ollama pull hf.co/unsloth/Qwen3.5-4B-GGUF:Q4_K_M  # Optional: local GGUF summarizer (override via LOCAL_RAG_LLM_MODEL)
+ollama pull qwen3-vl:4b                          # Optional: local VLM for image captioning (override via LOCAL_RAG_VLM_MODEL)
+
+# Recommended on 4GB VRAM GPUs (halves Ollama KV cache VRAM & prevents CPU spill):
+# setx OLLAMA_FLASH_ATTENTION 1
+# setx OLLAMA_KV_CACHE_TYPE q8_0
 ```
 
 ---
