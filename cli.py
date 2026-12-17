@@ -96,7 +96,7 @@ def index_cmd(
         "auto",
         "--backend",
         "-b",
-        help="Embedding backend: 'auto', 'torch', or 'ollama'",
+        help="Embedding backend: 'auto', 'torch', 'onnx' (CUDA FP16 / CPU INT8), 'onnx-fp16', 'onnx-int8', or 'ollama'",
     ),
     force: bool = typer.Option(
         False,
