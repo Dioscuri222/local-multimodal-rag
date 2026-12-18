@@ -23,6 +23,9 @@ class TestZeroLossOptimizations(unittest.TestCase):
             self.assertIn("vendor_sdk", patterns)
             self.assertIn("python_embeded", DEFAULT_IGNORE_DIRS)
             self.assertIn(".gradle", DEFAULT_IGNORE_DIRS)
+            self.assertIn(".cxx", DEFAULT_IGNORE_DIRS)
+            self.assertIn(".externalNativeBuild", DEFAULT_IGNORE_DIRS)
+            self.assertIn("captures", DEFAULT_IGNORE_DIRS)
 
             scan = scan_repository(str(repo))
             rel_paths = [f.rel_path for f in scan.files]
@@ -32,6 +35,20 @@ class TestZeroLossOptimizations(unittest.TestCase):
         self.assertEqual(DEFAULT_JINA_HF_MODEL, "jinaai/jina-embeddings-v2-base-code")
         emb = JinaCodeEmbedder()
         self.assertEqual(emb.hf_model, "jinaai/jina-embeddings-v2-base-code")
+
+    def test_parallel_scan_preserves_deterministic_order(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp) / "repo"
+            repo.mkdir()
+            expected = []
+            for i in range(12):
+                name = f"mod_{i:02d}.py"
+                (repo / name).write_text(f"def fn_{i}():\n    return {i}\n", encoding="utf-8")
+                expected.append(name)
+
+            scan = scan_repository(str(repo))
+            self.assertEqual([f.rel_path for f in scan.files], expected)
+            self.assertEqual(len(scan.chunks), 12)
 
 
 if __name__ == "__main__":

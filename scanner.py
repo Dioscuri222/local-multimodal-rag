@@ -1,4 +1,5 @@
 import ast
+from concurrent.futures import ThreadPoolExecutor
 import fnmatch
 import hashlib
 import os
@@ -44,6 +45,9 @@ DEFAULT_IGNORE_DIRS: Set[str] = {
     ".idea",
     ".vscode",
     ".gradle",
+    ".cxx",
+    ".externalNativeBuild",
+    "captures",
     "coverage",
     "htmlcov",
     "site-packages",
@@ -1024,27 +1028,34 @@ def scan_repository(
     gitignore_patterns = load_gitignore_patterns(root)
     result = RepoScanResult(repo_root=str(root))
 
+    root_str = str(root)
+    check_private = any(d == root or root in d.parents for d in LOCAL_RAG_PRIVATE_DIRS)
+    private_norm = {os.path.normcase(str(d)) for d in LOCAL_RAG_PRIVATE_DIRS} if check_private else set()
+
     candidates: List[Tuple[str, Path, str, str]] = []
-    for dirpath, dirnames, filenames in os.walk(root):
-        rel_dir = Path(dirpath).relative_to(root).as_posix()
+    for dirpath, dirnames, filenames in os.walk(root_str):
+        rel_dir = os.path.relpath(dirpath, root_str).replace("\\", "/")
+        if rel_dir == ".":
+            rel_dir = ""
         kept_dirs: List[str] = []
         for d in sorted(dirnames):
             if d in DEFAULT_IGNORE_DIRS or d.startswith(".venv"):
                 continue
-            if (Path(dirpath) / d).resolve() in LOCAL_RAG_PRIVATE_DIRS:
+            if check_private and os.path.normcase(os.path.join(dirpath, d)) in private_norm:
                 continue
-            if is_ignored(f"{rel_dir}/{d}".lstrip("./"), d, gitignore_patterns):
+            rel_sub = f"{rel_dir}/{d}" if rel_dir else d
+            if is_ignored(rel_sub, d, gitignore_patterns):
                 continue
             kept_dirs.append(d)
         dirnames[:] = kept_dirs
 
         for fname in sorted(filenames):
-            fpath = Path(dirpath) / fname
-            rel_posix = fpath.relative_to(root).as_posix()
+            rel_posix = f"{rel_dir}/{fname}" if rel_dir else fname
             if is_ignored(rel_posix, fname, gitignore_patterns):
                 result.record_skip("ignored", rel_posix)
                 continue
-            ext = fpath.suffix.lower()
+            _, ext_raw = os.path.splitext(fname)
+            ext = ext_raw.lower()
             if (
                 ext not in CODE_EXTENSIONS
                 and ext not in MULTIMODAL_EXTENSIONS
@@ -1052,10 +1063,11 @@ def scan_repository(
             ):
                 result.record_skip("unsupported_ext", rel_posix)
                 continue
-            candidates.append((rel_posix, fpath, ext, fname))
+            candidates.append((rel_posix, Path(dirpath, fname), ext, fname))
 
     text_candidates = [c for c in candidates if c[2] not in MULTIMODAL_EXTENSIONS]
     mm_candidates = [c for c in candidates if c[2] in MULTIMODAL_EXTENSIONS]
+    max_workers = min(8, os.cpu_count() or 4)
 
     if _rust_core is not None and text_candidates:
         entry_lower = {n.lower() for n in ENTRY_POINT_NAMES}
@@ -1090,11 +1102,19 @@ def scan_repository(
             result.files.append(scanned)
             result.language_counts[scanned.ext] = result.language_counts.get(scanned.ext, 0) + 1
             result.chunks.extend(chunks)
-    else:
-        for rel_posix, fpath, _, _ in text_candidates:
-            item, reason = scan_single_file(
-                root, fpath, gitignore_patterns, max_file_size_bytes, max_lines_per_chunk, overlap_lines
+    elif text_candidates:
+        def _scan_text_item(c: Tuple[str, Path, str, str]):
+            return c[0], scan_single_file(
+                root, c[1], gitignore_patterns, max_file_size_bytes, max_lines_per_chunk, overlap_lines
             )
+
+        if len(text_candidates) >= 8 and max_workers > 1:
+            with ThreadPoolExecutor(max_workers=max_workers) as pool:
+                text_results = list(pool.map(_scan_text_item, text_candidates))
+        else:
+            text_results = [_scan_text_item(c) for c in text_candidates]
+
+        for rel_posix, (item, reason) in text_results:
             if item is None:
                 result.record_skip(reason or "read_error", rel_posix)
                 continue
@@ -1103,14 +1123,23 @@ def scan_repository(
             result.language_counts[scanned.ext] = result.language_counts.get(scanned.ext, 0) + 1
             result.chunks.extend(chunks)
 
-    for rel_posix, fpath, ext, _ in mm_candidates:
-        item, reason = _scan_multimodal_file(fpath, rel_posix, ext)
-        if item is None:
-            result.record_skip(reason or "read_error", rel_posix)
-            continue
-        scanned, chunks = item
-        result.files.append(scanned)
-        result.language_counts[scanned.ext] = result.language_counts.get(scanned.ext, 0) + 1
-        result.chunks.extend(chunks)
+    if mm_candidates:
+        def _scan_mm_item(c: Tuple[str, Path, str, str]):
+            return c[0], _scan_multimodal_file(c[1], c[0], c[2])
+
+        if len(mm_candidates) >= 4 and max_workers > 1:
+            with ThreadPoolExecutor(max_workers=max_workers) as pool:
+                mm_results = list(pool.map(_scan_mm_item, mm_candidates))
+        else:
+            mm_results = [_scan_mm_item(c) for c in mm_candidates]
+
+        for rel_posix, (item, reason) in mm_results:
+            if item is None:
+                result.record_skip(reason or "read_error", rel_posix)
+                continue
+            scanned, chunks = item
+            result.files.append(scanned)
+            result.language_counts[scanned.ext] = result.language_counts.get(scanned.ext, 0) + 1
+            result.chunks.extend(chunks)
 
     return result
