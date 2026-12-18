@@ -283,8 +283,27 @@ class JinaCodeEmbedder:
                 vecs[row_idx] /= norm
         return vecs
 
+    def _onnx_cache_paths(self, quantization: str) -> Tuple[Path, Path]:
+        model_key = re.sub(r"[^a-zA-Z0-9_.-]", "_", self.hf_model)
+        default_cache = Path.home() / ".cache" / "local_rag" / "onnx"
+        cache_root = Path(os.environ.get("LOCAL_RAG_ONNX_CACHE", default_cache))
+        model_dir = cache_root / model_key
+        return model_dir / "model.onnx", model_dir / f"model-{quantization}.onnx"
+
+    def _has_cached_onnx_fp16(self) -> bool:
+        if self.device == "cpu":
+            return False
+        _, quantized_path = self._onnx_cache_paths("fp16")
+        if not quantized_path.is_file():
+            return False
+        try:
+            import onnxruntime as ort
+
+            return "CUDAExecutionProvider" in ort.get_available_providers()
+        except Exception:
+            return False
+
     def _init_onnx(self) -> None:
-        import torch
         import onnxruntime as ort
         from transformers import AutoTokenizer
 
@@ -301,19 +320,16 @@ class JinaCodeEmbedder:
         if quantization == "fp16":
             evict_ollama_vram(self.ollama_url)
 
-        model_key = re.sub(r"[^a-zA-Z0-9_.-]", "_", self.hf_model)
-        default_cache = Path.home() / ".cache" / "local_rag" / "onnx"
-        cache_root = Path(os.environ.get("LOCAL_RAG_ONNX_CACHE", default_cache))
-        model_dir = cache_root / model_key
-        model_dir.mkdir(parents=True, exist_ok=True)
-        fp32_path = model_dir / "model.onnx"
-        quantized_path = model_dir / f"model-{quantization}.onnx"
+        fp32_path, quantized_path = self._onnx_cache_paths(quantization)
+        quantized_path.parent.mkdir(parents=True, exist_ok=True)
 
         self._tokenizer = AutoTokenizer.from_pretrained(
             self.hf_model, trust_remote_code=True, local_files_only=True
         )
         if not quantized_path.is_file():
             if not fp32_path.is_file():
+                import torch
+
                 original_device = self.device
                 self.device = "cpu"
                 try:
@@ -339,11 +355,21 @@ class JinaCodeEmbedder:
                     op_types_to_quantize=["MatMul", "Gemm"],
                 )
 
+        sess_options = ort.SessionOptions()
+        sess_options.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_ALL
+        sess_options.inter_op_num_threads = 1
+        sess_options.intra_op_num_threads = min(6, os.cpu_count() or 4)
+
         if quantization == "fp16":
-            providers = ["CUDAExecutionProvider", "CPUExecutionProvider"]
+            providers = [
+                ("CUDAExecutionProvider", {"cudnn_conv_algo_search": "HEURISTIC"}),
+                "CPUExecutionProvider",
+            ]
         else:
             providers = ["CPUExecutionProvider"]
-        self._onnx_session = ort.InferenceSession(str(quantized_path), providers=providers)
+        self._onnx_session = ort.InferenceSession(
+            str(quantized_path), sess_options=sess_options, providers=providers
+        )
         provider = self._onnx_session.get_providers()[0]
         self.active_backend = f"onnx-{quantization} ({self.hf_model}; {provider})"
 
@@ -442,7 +468,17 @@ class JinaCodeEmbedder:
                 self.active_backend = f"{self.active_backend} (ONNX fallback: {exc})"
             return
 
-        # In auto mode, prefer PyTorch CUDA FP16 directly on GPU if cached locally
+        # In auto mode, prefer cached ONNX FP16 on CUDA (avoids PyTorch import overhead)
+        if self._has_cached_onnx_fp16():
+            try:
+                self._init_onnx()
+                return
+            except Exception:
+                self._onnx_session = None
+                self._tokenizer = None
+                self.active_backend = None
+
+        # Next, prefer PyTorch CUDA FP16 directly on GPU if cached locally
         try:
             import torch
 

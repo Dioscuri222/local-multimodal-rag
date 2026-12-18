@@ -82,7 +82,10 @@ class TestOnnxEmbedder(unittest.TestCase):
             backend="onnx-fp16",
             available_providers=["CUDAExecutionProvider", "CPUExecutionProvider"],
             quantization="fp16",
-            providers=["CUDAExecutionProvider", "CPUExecutionProvider"],
+            providers=[
+                ("CUDAExecutionProvider", {"cudnn_conv_algo_search": "HEURISTIC"}),
+                "CPUExecutionProvider",
+            ],
         )
 
     def _assert_onnx_provider(self, backend, available_providers, quantization, providers):
@@ -155,6 +158,32 @@ class TestOnnxEmbedder(unittest.TestCase):
         onnx_mod.load.assert_called_once_with(str(fp32_path))
         float16_mod.convert_float_to_float16.assert_called_once_with(loaded_proto, keep_io_types=True)
         onnx_mod.save.assert_called_once_with(fp16_proto, str(model_dir / "model-fp16.onnx"))
+
+    def test_cached_onnx_init_does_not_import_torch(self):
+        ort = MagicMock()
+        ort.get_available_providers.return_value = ["CUDAExecutionProvider", "CPUExecutionProvider"]
+        session = MagicMock()
+        session.get_providers.return_value = ["CUDAExecutionProvider"]
+        ort.InferenceSession.return_value = session
+        transformers = MagicMock()
+        transformers.AutoTokenizer.from_pretrained.return_value = MagicMock()
+
+        with tempfile.TemporaryDirectory() as tmp:
+            model_dir = Path(tmp) / "jina_model"
+            model_dir.mkdir()
+            (model_dir / "model-fp16.onnx").touch()
+            with (
+                patch.dict(os.environ, {"LOCAL_RAG_ONNX_CACHE": tmp}),
+                patch.dict(
+                    "sys.modules",
+                    {"onnxruntime": ort, "transformers": transformers, "torch": None},
+                ),
+                patch("indexer.evict_ollama_vram"),
+            ):
+                embedder = JinaCodeEmbedder(backend="onnx-fp16", hf_model="jina/model")
+                embedder._init_onnx()
+
+        self.assertTrue(embedder.active_backend.startswith("onnx-fp16"))
 
 
 if __name__ == "__main__":

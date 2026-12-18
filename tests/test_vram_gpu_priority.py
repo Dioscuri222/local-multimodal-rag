@@ -40,6 +40,7 @@ class TestVramAndGpuPriority(unittest.TestCase):
             emb.active_backend = "torch (jinaai/jina-embeddings-v2-base-code on cuda)"
 
         with (
+            patch.object(emb, "_has_cached_onnx_fp16", return_value=False),
             patch("torch.cuda.is_available", return_value=True),
             patch("indexer.evict_ollama_vram") as mock_evict,
             patch.object(emb, "_init_torch", side_effect=fake_init_torch) as mock_torch,
@@ -56,6 +57,7 @@ class TestVramAndGpuPriority(unittest.TestCase):
         emb = JinaCodeEmbedder(backend="auto")
 
         with (
+            patch.object(emb, "_has_cached_onnx_fp16", return_value=False),
             patch("torch.cuda.is_available", return_value=True),
             patch("indexer.evict_ollama_vram"),
             patch.object(emb, "_init_torch", side_effect=OSError("not cached")),
@@ -64,6 +66,23 @@ class TestVramAndGpuPriority(unittest.TestCase):
             emb._ensure_ready()
 
         self.assertTrue(emb.active_backend.startswith("ollama"))
+
+    def test_auto_backend_prefers_cached_onnx_fp16_when_cuda_available(self):
+        emb = JinaCodeEmbedder(backend="auto")
+
+        def fake_init_onnx():
+            emb.active_backend = "onnx-fp16 (jinaai/jina-embeddings-v2-base-code; CUDAExecutionProvider)"
+
+        with (
+            patch.object(emb, "_has_cached_onnx_fp16", return_value=True),
+            patch.object(emb, "_init_onnx", side_effect=fake_init_onnx) as mock_onnx,
+            patch.object(emb, "_init_torch") as mock_torch,
+        ):
+            emb._ensure_ready()
+
+        mock_onnx.assert_called_once()
+        mock_torch.assert_not_called()
+        self.assertTrue(emb.active_backend.startswith("onnx-fp16"))
 
 
 if __name__ == "__main__":
