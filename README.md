@@ -189,3 +189,11 @@ Example MCP config entry:
 python -m maturin build --release --manifest-path rust_core/Cargo.toml -i python
 pip install --force-reinstall --no-deps rust_core/target/wheels/local_rag_core-*.whl
 ```
+
+---
+
+## Anti-Timeout Checkpointing & Optional Remote GPU Offload (Colab G4 96GB)
+
+- **Checkpointed Batch Indexing & Safety Guards:** MCP `local_rag_index` commits file-aligned batches (256 chunks per checkpoint) within a **45s budget** (`30s` during `local_rag_search` auto-index) and protects against accidental OS-root or >5,000-file scans unless `allow_large_repo=true`. Large repos save partial progress and resume cleanly on the next call.
+- **MCP Background Warmup & Error Telemetry:** `mcp_server.py` warms the cached `onnx-fp16` CUDA session in the background on `initialize` (with cached `.opt.onnx` optimized graphs) and logs `mcp_error` events to `data/localrag.log.jsonl`.
+- **Optional Remote GPU Offload (Google Colab G4 96GB / L4 / A100):** Open [colab/localrag_gpu_worker.ipynb](colab/localrag_gpu_worker.ipynb) on a Colab GPU runtime, copy the printed `LOCAL_RAG_REMOTE_URL` + `LOCAL_RAG_REMOTE_TOKEN` into your shell, and run `cli.py index`. Bulk indexing (`>= 32` chunks) offloads over authenticated HTTPS while single-query search stays instant on local GPU—with automatic local fallback if Colab disconnects.

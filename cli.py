@@ -1,3 +1,4 @@
+import os
 from pathlib import Path
 from typing import Optional
 
@@ -96,7 +97,12 @@ def index_cmd(
         "auto",
         "--backend",
         "-b",
-        help="Embedding backend: 'auto', 'torch', 'onnx' (CUDA FP16 / CPU INT8), 'onnx-fp16', 'onnx-int8', or 'ollama'",
+        help="Embedding backend: 'auto', 'remote', 'torch', 'onnx' (CUDA FP16 / CPU INT8), 'onnx-fp16', 'onnx-int8', or 'ollama'",
+    ),
+    remote_url: Optional[str] = typer.Option(
+        None,
+        "--remote-url",
+        help="Optional HTTPS URL for Colab G4 96GB Remote GPU Worker (overrides LOCAL_RAG_REMOTE_URL)",
     ),
     force: bool = typer.Option(
         False,
@@ -111,6 +117,8 @@ def index_cmd(
     ),
 ) -> None:
     """Scan repository files, chunk code, and build/update the local Jina vector index."""
+    if remote_url:
+        os.environ["LOCAL_RAG_REMOTE_URL"] = remote_url
     repo_root = str(Path(repo).resolve())
     console.print(f"[bold cyan]Indexing repository:[/bold cyan] {repo_root} (backend={backend}, vlm={vlm})")
     stats = index_repository(repo_root, backend=backend, force_reindex=force, enable_vlm=vlm)
