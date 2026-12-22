@@ -16,3 +16,5 @@ data/*.db-wal
 Thumbs.db
 rust_core/target/
 rust_core/Cargo.lock
+HUGGINGFACE/
+colab/
