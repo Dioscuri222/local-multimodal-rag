@@ -5,6 +5,7 @@ import re
 import sqlite3
 import subprocess
 import tempfile
+import threading
 import time
 from dataclasses import dataclass
 from pathlib import Path
@@ -18,6 +19,7 @@ try:
 except ImportError:
     _rust_core = None
 
+from remote_gpu import RemoteGPUClient, get_remote_config
 from scanner import CodeChunk, RepoScanResult, scan_repository, scan_specific_files
 from telemetry import log_event
 
@@ -49,7 +51,7 @@ def evict_ollama_vram(
     base = ollama_url.rstrip("/")
     evicted: List[str] = []
     try:
-        resp = sess.get(f"{base}/api/ps", timeout=3)
+        resp = sess.get(f"{base}/api/ps", timeout=1.0)
         if resp.status_code != 200:
             return evicted
         models = [m.get("name", "") for m in resp.json().get("models", []) if m.get("name")]
@@ -106,6 +108,28 @@ class IndexStats:
     backend_used: str
     elapsed_seconds: float
     sync_mode: str = "full-sha256"
+    partial: bool = False
+    remaining_files: int = 0
+    remaining_chunks: int = 0
+    guard_triggered: Optional[str] = None
+
+
+_PROTECTED_WINDOWS_DIRS: Set[str] = {
+    "c:\\windows",
+    "c:\\users",
+    "c:\\program files",
+    "c:\\program files (x86)",
+    "c:\\programdata",
+}
+
+
+def _is_protected_os_root(root: Path) -> bool:
+    """Return True for OS/drive roots that should never be indexed accidentally."""
+    resolved = root.resolve()
+    if resolved.parent == resolved:
+        return True
+    norm = str(resolved).lower().rstrip("\\/")
+    return norm in _PROTECTED_WINDOWS_DIRS
 
 
 def _resolve_writable_cache_dir() -> Path:
@@ -161,6 +185,7 @@ class JinaCodeEmbedder:
         self._model = None
         self._onnx_session = None
         self.active_backend: Optional[str] = None
+        self._lock = threading.RLock()
 
     def _is_ollama_model_available(self) -> bool:
         try:
@@ -356,7 +381,6 @@ class JinaCodeEmbedder:
                 )
 
         sess_options = ort.SessionOptions()
-        sess_options.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_ALL
         sess_options.inter_op_num_threads = 1
         sess_options.intra_op_num_threads = min(6, os.cpu_count() or 4)
 
@@ -367,9 +391,30 @@ class JinaCodeEmbedder:
             ]
         else:
             providers = ["CPUExecutionProvider"]
-        self._onnx_session = ort.InferenceSession(
-            str(quantized_path), sess_options=sess_options, providers=providers
-        )
+
+        opt_path = quantized_path.with_suffix(".opt.onnx")
+        if opt_path.is_file():
+            try:
+                sess_options.graph_optimization_level = ort.GraphOptimizationLevel.ORT_DISABLE_ALL
+                self._onnx_session = ort.InferenceSession(
+                    str(opt_path), sess_options=sess_options, providers=providers
+                )
+            except Exception:
+                opt_path.unlink(missing_ok=True)
+                self._onnx_session = None
+
+        if self._onnx_session is None:
+            sess_options = ort.SessionOptions()
+            sess_options.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_ALL
+            sess_options.inter_op_num_threads = 1
+            sess_options.intra_op_num_threads = min(6, os.cpu_count() or 4)
+            try:
+                sess_options.optimized_model_filepath = str(opt_path)
+            except Exception:
+                pass
+            self._onnx_session = ort.InferenceSession(
+                str(quantized_path), sess_options=sess_options, providers=providers
+            )
         provider = self._onnx_session.get_providers()[0]
         self.active_backend = f"onnx-{quantization} ({self.hf_model}; {provider})"
 
@@ -441,7 +486,11 @@ class JinaCodeEmbedder:
         return np.vstack(all_vecs) if all_vecs else np.zeros((0, 768), dtype=np.float32)
 
     def _ensure_ready(self) -> None:
-        if self.active_backend is not None:
+        with self._lock:
+            self._ensure_ready_unlocked()
+
+    def _ensure_ready_unlocked(self) -> None:
+        if self.active_backend is not None and not self.active_backend.startswith("remote-gpu"):
             return
 
         if self.backend in {"hash", "lexical-hash"}:
@@ -552,15 +601,35 @@ class JinaCodeEmbedder:
     def encode(self, texts: List[str], batch_size: int = 16) -> np.ndarray:
         if not texts:
             return np.zeros((0, 768), dtype=np.float32)
-        self._ensure_ready()
-        assert self.active_backend is not None
-        if self.active_backend.startswith("ollama"):
-            return self._encode_ollama(texts, batch_size=max(batch_size, 32))
-        if self.active_backend.startswith("lexical-hash"):
-            return self._encode_lexical_hash(texts)
-        if self.active_backend.startswith("onnx-"):
-            return self._encode_onnx(texts, batch_size=batch_size)
-        return self._encode_torch(texts, batch_size=batch_size)
+
+        # Optional hybrid offload to remote GPU (e.g. Colab G4 96GB) for bulk indexing
+        if self.backend in {"auto", "remote"}:
+            try:
+                remote_cfg = get_remote_config()
+            except ValueError:
+                remote_cfg = None
+            if remote_cfg is not None and (
+                self.backend == "remote" or len(texts) >= remote_cfg.min_chunks
+            ):
+                try:
+                    client = RemoteGPUClient(remote_cfg)
+                    vecs = client.embed(texts)
+                    self.active_backend = f"remote-gpu ({remote_cfg.base_url})"
+                    return vecs
+                except Exception:
+                    if self.backend == "remote":
+                        self.backend = "auto"
+
+        with self._lock:
+            self._ensure_ready_unlocked()
+            assert self.active_backend is not None
+            if self.active_backend.startswith("ollama"):
+                return self._encode_ollama(texts, batch_size=max(batch_size, 32))
+            if self.active_backend.startswith("lexical-hash"):
+                return self._encode_lexical_hash(texts)
+            if self.active_backend.startswith("onnx-"):
+                return self._encode_onnx(texts, batch_size=batch_size)
+            return self._encode_torch(texts, batch_size=batch_size)
 
     def unload(self) -> None:
         self._onnx_session = None
@@ -600,6 +669,8 @@ def unload_cached_embedder() -> None:
 def init_db(conn: sqlite3.Connection) -> None:
     conn.execute("PRAGMA journal_mode=WAL;")
     conn.execute("PRAGMA synchronous=NORMAL;")
+    conn.execute("PRAGMA busy_timeout=10000;")
+    conn.execute("PRAGMA cache_size=-16000;")
     conn.execute(
         """
         CREATE TABLE IF NOT EXISTS meta (
@@ -833,6 +904,10 @@ def index_repository(
     enable_vlm: bool = True,
     vlm_budget_seconds: Optional[float] = 60.0,
     keep_embedder_warm: bool = False,
+    embed_budget_seconds: Optional[float] = None,
+    checkpoint_chunk_batch: int = 256,
+    max_files_guard: Optional[int] = None,
+    allow_large_repo: bool = False,
 ) -> IndexStats:
     t0 = time.perf_counter()
     root = Path(repo_path).resolve()
@@ -840,6 +915,28 @@ def index_repository(
         raise FileNotFoundError(f"Repository path not found: {root}")
 
     db_path = get_repo_db_path(str(root), custom_db_path)
+    if not allow_large_repo and _is_protected_os_root(root):
+        msg = (
+            f"Refusing to index protected OS/drive root '{root}'. "
+            "Target a specific project folder or pass allow_large_repo=True."
+        )
+        log_event("index_guard", repo=str(root), stages_ms={}, meta={"reason": "protected_os_root"})
+        return IndexStats(
+            repo_root=str(root),
+            db_path=str(db_path),
+            total_files=0,
+            indexed_files=0,
+            skipped_unchanged_files=0,
+            removed_files=0,
+            total_chunks=0,
+            new_chunks_embedded=0,
+            backend_used="guarded (skipped)",
+            elapsed_seconds=round(time.perf_counter() - t0, 2),
+            sync_mode="guarded",
+            partial=True,
+            guard_triggered=msg,
+        )
+
     conn = sqlite3.connect(str(db_path), timeout=30.0)
     embedder = _get_cached_embedder(backend) if keep_embedder_warm else JinaCodeEmbedder(backend=backend)
     sync_mode = "full-sha256"
@@ -913,9 +1010,36 @@ def index_repository(
         db_ms = 0.0
         fallbacks: List[str] = []
         vlm_captioned = 0
+        partial = False
+        guard_triggered: Optional[str] = None
+        embedded_files_count = 0
+        embedded_chunks_count = 0
 
         backend_used = "cached (no changes)"
-        if chunks_to_embed:
+        if (
+            max_files_guard is not None
+            and not allow_large_repo
+            and len(changed_files) > max_files_guard
+        ):
+            guard_triggered = (
+                f"Repository has {len(changed_files)} changed files ({len(chunks_to_embed)} chunks), "
+                f"exceeding guard limit {max_files_guard}. Target a specific subfolder or pass allow_large_repo=True."
+            )
+            partial = True
+            backend_used = "guarded (skipped)"
+            fallbacks.append("max_files_guard")
+            log_event(
+                "index_guard",
+                repo=str(root),
+                stages_ms={"scan_ms": scan_ms},
+                meta={
+                    "reason": "max_files_guard",
+                    "changed_files": len(changed_files),
+                    "new_chunks": len(chunks_to_embed),
+                    "limit": max_files_guard,
+                },
+            )
+        elif chunks_to_embed:
             img_chunks_all = [c for c in chunks_to_embed if c.modality == "image"]
             log_event(
                 "index_stage",
@@ -988,48 +1112,84 @@ def index_repository(
                 stages_ms={"vlm_ms": vlm_ms},
                 meta={"stage": "embed_start", "new_chunks": len(chunks_to_embed)},
             )
-            t_emb0 = time.perf_counter()
-            texts = [format_chunk_for_embedding(c) for c in chunks_to_embed]
-            vectors = embedder.encode(texts, batch_size=batch_size)
-            embed_ms = (time.perf_counter() - t_emb0) * 1000.0
-            backend_used = embedder.active_backend or backend
-            if backend_used.startswith("lexical-hash"):
-                fallbacks.append("degraded_hash_backend")
 
-            t_db0 = time.perf_counter()
-            if changed_paths:
+            # Group changed files and their chunks into file-aligned checkpoint batches
+            chunks_by_file: Dict[str, List[CodeChunk]] = {}
+            for c in chunks_to_embed:
+                chunks_by_file.setdefault(c.file_path, []).append(c)
+
+            file_batches: List[Tuple[List[Any], List[CodeChunk]]] = []
+            cur_files: List[Any] = []
+            cur_chunks: List[CodeChunk] = []
+            max_batch_chunks = max(1, int(checkpoint_chunk_batch))
+            for f in changed_files:
+                f_chunks = chunks_by_file.get(f.rel_path, [])
+                if cur_files and len(cur_chunks) + len(f_chunks) > max_batch_chunks:
+                    file_batches.append((cur_files, cur_chunks))
+                    cur_files = []
+                    cur_chunks = []
+                cur_files.append(f)
+                cur_chunks.extend(f_chunks)
+            if cur_files:
+                file_batches.append((cur_files, cur_chunks))
+
+            t_emb_loop0 = time.perf_counter()
+            for batch_files, batch_chunks in file_batches:
+                if (
+                    embedded_chunks_count > 0
+                    and embed_budget_seconds is not None
+                    and (time.perf_counter() - t_emb_loop0) >= embed_budget_seconds
+                ):
+                    partial = True
+                    fallbacks.append("embed_budget_exceeded")
+                    break
+
+                t_emb0 = time.perf_counter()
+                texts = [format_chunk_for_embedding(c) for c in batch_chunks]
+                vectors = embedder.encode(texts, batch_size=batch_size) if texts else np.zeros((0, 768), dtype=np.float32)
+                embed_ms += (time.perf_counter() - t_emb0) * 1000.0
+                backend_used = embedder.active_backend or backend
+
+                t_db0 = time.perf_counter()
+                batch_paths = [f.rel_path for f in batch_files]
                 conn.executemany(
                     "DELETE FROM chunks_fts WHERE file_path = ?;",
-                    [(p,) for p in changed_paths],
+                    [(p,) for p in batch_paths],
                 )
                 conn.executemany(
                     "DELETE FROM chunks WHERE file_path = ?;",
-                    [(p,) for p in changed_paths],
+                    [(p,) for p in batch_paths],
                 )
+                now = time.time()
+                conn.executemany(
+                    """
+                    INSERT OR REPLACE INTO files
+                    (file_path, abs_path, ext, size_bytes, line_count, file_hash, is_entry_point, updated_at)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?);
+                    """,
+                    [
+                        (
+                            f.rel_path,
+                            f.abs_path,
+                            f.ext,
+                            f.size_bytes,
+                            f.line_count,
+                            f.file_hash,
+                            1 if f.is_entry_point else 0,
+                            now,
+                        )
+                        for f in batch_files
+                    ],
+                )
+                _insert_chunks_and_fts(conn, batch_chunks, vectors)
+                conn.commit()
+                db_ms += (time.perf_counter() - t_db0) * 1000.0
 
-            now = time.time()
-            conn.executemany(
-                """
-                INSERT OR REPLACE INTO files
-                (file_path, abs_path, ext, size_bytes, line_count, file_hash, is_entry_point, updated_at)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?);
-                """,
-                [
-                    (
-                        f.rel_path,
-                        f.abs_path,
-                        f.ext,
-                        f.size_bytes,
-                        f.line_count,
-                        f.file_hash,
-                        1 if f.is_entry_point else 0,
-                        now,
-                    )
-                    for f in changed_files
-                ],
-            )
-            _insert_chunks_and_fts(conn, chunks_to_embed, vectors)
-            db_ms = (time.perf_counter() - t_db0) * 1000.0
+                embedded_files_count += len(batch_files)
+                embedded_chunks_count += len(batch_chunks)
+
+            if backend_used.startswith("lexical-hash"):
+                fallbacks.append("degraded_hash_backend")
 
         conn.execute(
             "INSERT OR REPLACE INTO meta (key, value) VALUES ('repo_root', ?);",
@@ -1043,12 +1203,12 @@ def index_repository(
             "INSERT OR REPLACE INTO meta (key, value) VALUES ('last_indexed', ?);",
             (str(time.time()),),
         )
-        if current_head:
+        if current_head and not partial:
             conn.execute(
                 "INSERT OR REPLACE INTO meta (key, value) VALUES ('last_git_head', ?);",
                 (current_head,),
             )
-        if backend_used != "cached (no changes)":
+        if backend_used not in {"cached (no changes)", "guarded (skipped)"}:
             conn.execute(
                 "INSERT OR REPLACE INTO meta (key, value) VALUES ('backend', ?);",
                 (backend_used,),
@@ -1062,7 +1222,9 @@ def index_repository(
         if not keep_embedder_warm:
             embedder.unload()
 
-    unchanged_count = max(0, total_files_in_db - len(changed_files))
+    remaining_files = max(0, len(changed_files) - embedded_files_count)
+    remaining_chunks = max(0, len(chunks_to_embed) - embedded_chunks_count)
+    unchanged_count = max(0, total_files_in_db - embedded_files_count)
     elapsed = round(time.perf_counter() - t0, 2)
     log_event(
         "index",
@@ -1071,9 +1233,12 @@ def index_repository(
         meta={
             "backend": backend_used,
             "sync_mode": sync_mode,
-            "indexed_files": len(changed_files),
-            "new_chunks": len(chunks_to_embed),
+            "indexed_files": embedded_files_count,
+            "new_chunks": embedded_chunks_count,
             "vlm_captioned": vlm_captioned,
+            "partial": partial,
+            "remaining_files": remaining_files,
+            "remaining_chunks": remaining_chunks,
             "fallbacks": fallbacks,
         },
     )
@@ -1081,14 +1246,18 @@ def index_repository(
         repo_root=str(root),
         db_path=str(db_path),
         total_files=total_files_in_db,
-        indexed_files=len(changed_files),
+        indexed_files=embedded_files_count,
         skipped_unchanged_files=unchanged_count,
         removed_files=len(removed_paths),
         total_chunks=total_chunks_in_db,
-        new_chunks_embedded=len(chunks_to_embed),
+        new_chunks_embedded=embedded_chunks_count,
         backend_used=backend_used,
         elapsed_seconds=elapsed,
         sync_mode=sync_mode,
+        partial=partial,
+        remaining_files=remaining_files,
+        remaining_chunks=remaining_chunks,
+        guard_triggered=guard_triggered,
     )
 
 
@@ -1173,6 +1342,8 @@ def search_repository(
     max_chunks_per_file: int = 2,
     modality: Optional[str] = None,
     enable_vlm: bool = False,
+    embed_budget_seconds: Optional[float] = None,
+    max_files_guard: Optional[int] = None,
 ) -> List[SearchHit]:
     if auto_index:
         index_repository(
@@ -1181,6 +1352,8 @@ def search_repository(
             custom_db_path=custom_db_path,
             enable_vlm=enable_vlm,
             keep_embedder_warm=True,
+            embed_budget_seconds=embed_budget_seconds,
+            max_files_guard=max_files_guard,
         )
 
     db_path = get_repo_db_path(repo_path, custom_db_path)
