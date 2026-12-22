@@ -1,17 +1,47 @@
 import json
+import os
 import sys
+import threading
 import traceback
 from pathlib import Path
-from typing import Any, Dict
+from typing import Any, Dict, Optional
 
 from evaluator import evaluate_repository
-from indexer import clean_caches, compute_coverage, index_repository, list_caches, search_repository
+from indexer import (
+    _get_cached_embedder,
+    clean_caches,
+    compute_coverage,
+    index_repository,
+    list_caches,
+    search_repository,
+)
 from summarizer import generate_project_map, summarize_search_hits
+from telemetry import log_event
 
 SERVER_INFO = {
     "name": "local-rag",
-    "version": "2.1.0",
+    "version": "2.2.0",
 }
+
+MCP_EMBED_BUDGET_SECONDS = 45.0
+MCP_SEARCH_EMBED_BUDGET_SECONDS = 30.0
+MCP_MAX_FILES_GUARD = 5000
+
+
+def _start_background_warmup() -> Optional[threading.Thread]:
+    """Pre-warm the default embedder on a daemon thread so first tool calls avoid cold-start stalls."""
+    if os.environ.get("LOCAL_RAG_DISABLE_WARMUP", "0") == "1":
+        return None
+
+    def _warm() -> None:
+        try:
+            _get_cached_embedder("auto")._ensure_ready()
+        except Exception:
+            pass
+
+    t = threading.Thread(target=_warm, name="local-rag-warmup", daemon=True)
+    t.start()
+    return t
 
 TOOLS = [
     {
@@ -32,6 +62,11 @@ TOOLS = [
                 "enable_vlm": {
                     "type": "boolean",
                     "description": "Caption images via local Ollama VLM (default False to stay within MCP timeout; capped at 45s).",
+                    "default": False,
+                },
+                "allow_large_repo": {
+                    "type": "boolean",
+                    "description": "Allow indexing repositories exceeding the 5,000-file safety guard (checkpointed in 45s slices).",
                     "default": False,
                 },
             },
@@ -203,15 +238,20 @@ def handle_tool_call(name: str, arguments: Dict[str, Any]) -> str:
         repo_path = arguments["repo_path"]
         force = bool(arguments.get("force", False))
         enable_vlm = bool(arguments.get("enable_vlm", False))
+        allow_large_repo = bool(arguments.get("allow_large_repo", False))
         stats = index_repository(
             repo_path,
             force_reindex=force,
             enable_vlm=enable_vlm,
             vlm_budget_seconds=45.0,
             keep_embedder_warm=True,
+            embed_budget_seconds=MCP_EMBED_BUDGET_SECONDS,
+            max_files_guard=MCP_MAX_FILES_GUARD,
+            allow_large_repo=allow_large_repo,
         )
         payload = dict(stats.__dict__)
-        payload["coverage"] = compute_coverage(repo_path)
+        if not getattr(stats, "partial", False):
+            payload["coverage"] = compute_coverage(repo_path)
         return json.dumps(payload, indent=2)
 
     if name == "local_rag_search":
@@ -220,7 +260,13 @@ def handle_tool_call(name: str, arguments: Dict[str, Any]) -> str:
         top_k = int(arguments.get("top_k", 5))
         modality = arguments.get("modality")
         hits = search_repository(
-            repo_path, query=query, top_k=top_k, modality=modality, enable_vlm=False
+            repo_path,
+            query=query,
+            top_k=top_k,
+            modality=modality,
+            enable_vlm=False,
+            embed_budget_seconds=MCP_SEARCH_EMBED_BUDGET_SECONDS,
+            max_files_guard=MCP_MAX_FILES_GUARD,
         )
         lines = []
         for idx, h in enumerate(hits, 1):
@@ -241,7 +287,14 @@ def handle_tool_call(name: str, arguments: Dict[str, Any]) -> str:
         repo_path = arguments["repo_path"]
         query = arguments["query"]
         top_k = int(arguments.get("top_k", 5))
-        hits = search_repository(repo_path, query=query, top_k=top_k, enable_vlm=False)
+        hits = search_repository(
+            repo_path,
+            query=query,
+            top_k=top_k,
+            enable_vlm=False,
+            embed_budget_seconds=MCP_SEARCH_EMBED_BUDGET_SECONDS,
+            max_files_guard=MCP_MAX_FILES_GUARD,
+        )
         summary = summarize_search_hits(query=query, hits=hits)
         refs = "\n".join(
             f"- `{h.file_path}:{h.start_line}-{h.end_line}` (score={h.hybrid_score})"
@@ -316,6 +369,7 @@ def main() -> None:
         params = req.get("params") or {}
 
         if method == "initialize":
+            _start_background_warmup()
             resp = {
                 "jsonrpc": "2.0",
                 "id": msg_id,
@@ -351,6 +405,12 @@ def main() -> None:
                     },
                 }
             except Exception as err:
+                log_event(
+                    "mcp_error",
+                    repo=str(tool_args.get("repo_path", "")),
+                    stages_ms={},
+                    meta={"tool": tool_name, "error": str(err)},
+                )
                 resp = {
                     "jsonrpc": "2.0",
                     "id": msg_id,
