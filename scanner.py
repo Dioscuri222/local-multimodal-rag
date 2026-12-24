@@ -53,6 +53,11 @@ DEFAULT_IGNORE_DIRS: Set[str] = {
     "site-packages",
     "python_embeded",
     "__pypackages__",
+    "conda",
+    "miniconda3",
+    "anaconda3",
+    ".conda",
+    "installer_files",
     ".local_rag",
     ".system_generated",
 }
@@ -294,6 +299,7 @@ class ScannedFile:
     file_hash: str
     content: str
     is_entry_point: bool
+    mtime: float = 0.0
 
 
 @dataclass
@@ -862,6 +868,8 @@ def _scan_multimodal_file(
     fpath: Path,
     rel_posix: str,
     ext: str,
+    existing_hashes: Optional[Dict[str, str]] = None,
+    existing_stats: Optional[Dict[str, Tuple[int, Optional[float]]]] = None,
 ) -> Tuple[Optional[Tuple[ScannedFile, List[CodeChunk]]], Optional[str]]:
     from multimodal import (
         MAX_BINARY_FILE_BYTES,
@@ -878,11 +886,47 @@ def _scan_multimodal_file(
             return None, "empty"
         if stat.st_size > MAX_BINARY_FILE_BYTES:
             return None, "too_large"
+        # Fast stat skip: unchanged (size, mtime) with known hash -> skip read & parse completely
+        if existing_hashes and existing_stats and rel_posix in existing_hashes:
+            cached = existing_stats.get(rel_posix)
+            if (
+                cached is not None
+                and cached[1] is not None
+                and cached[0] == stat.st_size
+                and abs(cached[1] - stat.st_mtime) < 1e-3
+            ):
+                scanned = ScannedFile(
+                    rel_path=rel_posix,
+                    abs_path=str(fpath),
+                    ext=ext,
+                    size_bytes=stat.st_size,
+                    line_count=0,
+                    file_hash=existing_hashes[rel_posix],
+                    content="",
+                    is_entry_point=False,
+                    mtime=stat.st_mtime,
+                )
+                return (scanned, []), None
         raw_bytes = fpath.read_bytes()
     except OSError:
         return None, "read_error"
 
     file_hash = hashlib.sha256(raw_bytes).hexdigest()
+    # Hash-matched skip: avoid expensive PDF/Office parsing when content is identical
+    if existing_hashes and existing_hashes.get(rel_posix) == file_hash:
+        scanned = ScannedFile(
+            rel_path=rel_posix,
+            abs_path=str(fpath),
+            ext=ext,
+            size_bytes=stat.st_size,
+            line_count=0,
+            file_hash=file_hash,
+            content="",
+            is_entry_point=False,
+            mtime=stat.st_mtime,
+        )
+        return (scanned, []), None
+
     try:
         if ext == ".pdf":
             chunks, _ = parse_pdf_file(fpath, rel_posix, file_hash)
@@ -913,6 +957,7 @@ def _scan_multimodal_file(
         file_hash=file_hash,
         content="",
         is_entry_point=False,
+        mtime=stat.st_mtime,
     )
     return (scanned, chunks), None
 
@@ -924,6 +969,8 @@ def scan_single_file(
     max_file_size_bytes: int = 350 * 1024,
     max_lines_per_chunk: int = 65,
     overlap_lines: int = 15,
+    existing_hashes: Optional[Dict[str, str]] = None,
+    existing_stats: Optional[Dict[str, Tuple[int, Optional[float]]]] = None,
 ) -> Tuple[Optional[Tuple[ScannedFile, List[CodeChunk]]], Optional[str]]:
     """Returns ((scanned, chunks), None) on success or (None, skip_reason) on skip."""
     if not fpath.is_file():
@@ -939,26 +986,62 @@ def scan_single_file(
 
     ext = fpath.suffix.lower()
     if ext in MULTIMODAL_EXTENSIONS:
-        return _scan_multimodal_file(fpath, rel_posix, ext)
+        return _scan_multimodal_file(
+            fpath, rel_posix, ext, existing_hashes=existing_hashes, existing_stats=existing_stats
+        )
     if ext not in CODE_EXTENSIONS and fname.lower() not in ALLOWED_SPECIAL_FILENAMES:
         return None, "unsupported_ext"
 
+    is_entry = fname in ENTRY_POINT_NAMES or fname.lower() in {n.lower() for n in ENTRY_POINT_NAMES}
     try:
         stat = fpath.stat()
         if stat.st_size == 0:
             return None, "empty"
         if stat.st_size > max_file_size_bytes:
             return None, "too_large"
+        if existing_hashes and existing_stats and rel_posix in existing_hashes:
+            cached = existing_stats.get(rel_posix)
+            if (
+                cached is not None
+                and cached[1] is not None
+                and cached[0] == stat.st_size
+                and abs(cached[1] - stat.st_mtime) < 1e-3
+            ):
+                scanned = ScannedFile(
+                    rel_path=rel_posix,
+                    abs_path=str(fpath),
+                    ext=ext or fname.lower(),
+                    size_bytes=stat.st_size,
+                    line_count=0,
+                    file_hash=existing_hashes[rel_posix],
+                    content="",
+                    is_entry_point=is_entry,
+                    mtime=stat.st_mtime,
+                )
+                return (scanned, []), None
         raw_bytes = fpath.read_bytes()
         if is_binary_bytes(raw_bytes[:2048]):
             return None, "binary"
-        text = raw_bytes.decode("utf-8", errors="replace")
     except OSError:
         return None, "read_error"
 
     file_hash = hashlib.sha256(raw_bytes).hexdigest()
+    if existing_hashes and existing_hashes.get(rel_posix) == file_hash:
+        scanned = ScannedFile(
+            rel_path=rel_posix,
+            abs_path=str(fpath),
+            ext=ext or fname.lower(),
+            size_bytes=stat.st_size,
+            line_count=0,
+            file_hash=file_hash,
+            content="",
+            is_entry_point=is_entry,
+            mtime=stat.st_mtime,
+        )
+        return (scanned, []), None
+
+    text = raw_bytes.decode("utf-8", errors="replace")
     line_count = len(text.splitlines())
-    is_entry = fname in ENTRY_POINT_NAMES or fname.lower() in {n.lower() for n in ENTRY_POINT_NAMES}
 
     scanned = ScannedFile(
         rel_path=rel_posix,
@@ -969,6 +1052,7 @@ def scan_single_file(
         file_hash=file_hash,
         content=text,
         is_entry_point=is_entry,
+        mtime=stat.st_mtime,
     )
     chunks = chunk_file_content(
         rel_path=rel_posix,
@@ -1020,6 +1104,8 @@ def scan_repository(
     max_file_size_bytes: int = 350 * 1024,
     max_lines_per_chunk: int = 65,
     overlap_lines: int = 15,
+    existing_hashes: Optional[Dict[str, str]] = None,
+    existing_stats: Optional[Dict[str, Tuple[int, Optional[float]]]] = None,
 ) -> RepoScanResult:
     root = Path(repo_path).resolve()
     if not root.exists():
@@ -1071,14 +1157,63 @@ def scan_repository(
 
     if _rust_core is not None and text_candidates:
         entry_lower = {n.lower() for n in ENTRY_POINT_NAMES}
-        rust_rows = _rust_core.read_and_hash_files(
-            [str(c[1]) for c in text_candidates], max_file_size_bytes
+        to_read_rust: List[Tuple[str, Path, str, str, float]] = []
+        for rel_posix, fpath, ext, fname in text_candidates:
+            try:
+                st = fpath.stat()
+            except OSError:
+                result.record_skip("read_error", rel_posix)
+                continue
+            if existing_hashes and existing_stats and rel_posix in existing_hashes:
+                cached = existing_stats.get(rel_posix)
+                if (
+                    cached is not None
+                    and cached[1] is not None
+                    and cached[0] == st.st_size
+                    and abs(cached[1] - st.st_mtime) < 1e-3
+                ):
+                    scanned = ScannedFile(
+                        rel_path=rel_posix,
+                        abs_path=str(fpath),
+                        ext=ext or fname.lower(),
+                        size_bytes=st.st_size,
+                        line_count=0,
+                        file_hash=existing_hashes[rel_posix],
+                        content="",
+                        is_entry_point=(fname in ENTRY_POINT_NAMES or fname.lower() in entry_lower),
+                        mtime=st.st_mtime,
+                    )
+                    result.files.append(scanned)
+                    result.language_counts[scanned.ext] = result.language_counts.get(scanned.ext, 0) + 1
+                    continue
+            to_read_rust.append((rel_posix, fpath, ext, fname, st.st_mtime))
+
+        rust_rows = (
+            _rust_core.read_and_hash_files([str(c[1]) for c in to_read_rust], max_file_size_bytes)
+            if to_read_rust
+            else []
         )
-        for (rel_posix, fpath, ext, fname), (status, size_bytes, file_hash, text) in zip(
-            text_candidates, rust_rows
+        for (rel_posix, fpath, ext, fname, mtime), (status, size_bytes, file_hash, text) in zip(
+            to_read_rust, rust_rows
         ):
             if status != "ok":
                 result.record_skip(status, rel_posix)
+                continue
+            is_entry = fname in ENTRY_POINT_NAMES or fname.lower() in entry_lower
+            if existing_hashes and existing_hashes.get(rel_posix) == file_hash:
+                scanned = ScannedFile(
+                    rel_path=rel_posix,
+                    abs_path=str(fpath),
+                    ext=ext or fname.lower(),
+                    size_bytes=int(size_bytes),
+                    line_count=0,
+                    file_hash=file_hash,
+                    content="",
+                    is_entry_point=is_entry,
+                    mtime=mtime,
+                )
+                result.files.append(scanned)
+                result.language_counts[scanned.ext] = result.language_counts.get(scanned.ext, 0) + 1
                 continue
             scanned = ScannedFile(
                 rel_path=rel_posix,
@@ -1088,7 +1223,8 @@ def scan_repository(
                 line_count=len(text.splitlines()),
                 file_hash=file_hash,
                 content=text,
-                is_entry_point=(fname in ENTRY_POINT_NAMES or fname.lower() in entry_lower),
+                is_entry_point=is_entry,
+                mtime=mtime,
             )
             chunks = chunk_file_content(
                 rel_path=rel_posix,
@@ -1105,7 +1241,14 @@ def scan_repository(
     elif text_candidates:
         def _scan_text_item(c: Tuple[str, Path, str, str]):
             return c[0], scan_single_file(
-                root, c[1], gitignore_patterns, max_file_size_bytes, max_lines_per_chunk, overlap_lines
+                root,
+                c[1],
+                gitignore_patterns,
+                max_file_size_bytes,
+                max_lines_per_chunk,
+                overlap_lines,
+                existing_hashes=existing_hashes,
+                existing_stats=existing_stats,
             )
 
         if len(text_candidates) >= 8 and max_workers > 1:
@@ -1125,7 +1268,13 @@ def scan_repository(
 
     if mm_candidates:
         def _scan_mm_item(c: Tuple[str, Path, str, str]):
-            return c[0], _scan_multimodal_file(c[1], c[0], c[2])
+            return c[0], _scan_multimodal_file(
+                c[1],
+                c[0],
+                c[2],
+                existing_hashes=existing_hashes,
+                existing_stats=existing_stats,
+            )
 
         if len(mm_candidates) >= 4 and max_workers > 1:
             with ThreadPoolExecutor(max_workers=max_workers) as pool:
