@@ -18,3 +18,4 @@ rust_core/target/
 rust_core/Cargo.lock
 HUGGINGFACE/
 colab/
+PLAN_RUST_HYBRID.md

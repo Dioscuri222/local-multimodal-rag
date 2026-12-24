@@ -177,7 +177,7 @@ Example MCP config entry:
 
 ## Optional Rust Hybrid Accelerator (`rust_core/`)
 
-`local_rag_core` is an optional `PyO3` + `rayon` + `sha2` extension ([PLAN_RUST_HYBRID.md](PLAN_RUST_HYBRID.md)) that accelerates parallel file reading/SHA-256 hashing (`read_and_hash_files`) and raw SQLite BLOB dot-product scoring (`cosine_scores`), with automatic pure-Python/NumPy fallback when not compiled.
+`local_rag_core` is an optional `PyO3` + `rayon` + `sha2` extension (`rust_core/`) that accelerates parallel file reading/SHA-256 hashing (`read_and_hash_files`) and raw SQLite BLOB dot-product scoring (`cosine_scores`), with automatic pure-Python/NumPy fallback when not compiled.
 
 - **Measured Benchmarks:**
   - `scan_repository` on `OpenAmika` (195 files, 4,849 chunks, best of 3 warm runs): **527.1 ms (Rust)** vs **799.7 ms (Python)** (**1.52x / +34.1% faster**, 100% hash & chunk parity).
