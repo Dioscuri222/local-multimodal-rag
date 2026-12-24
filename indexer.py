@@ -653,6 +653,79 @@ class JinaCodeEmbedder:
 
 _EMBEDDER_CACHE: Dict[str, JinaCodeEmbedder] = {}
 
+# Bounded in-memory vector matrix cache: db_path_str -> (stamp, meta_rows, matrix_f32)
+_VECTOR_CACHE: Dict[str, Tuple[Tuple[str, int, int], List[Tuple[Any, ...]], np.ndarray]] = {}
+_VECTOR_CACHE_LOCK = threading.Lock()
+_VECTOR_CACHE_MAX_REPOS = 2
+_VECTOR_CACHE_MAX_BYTES = 50 * 1024 * 1024
+
+
+def _db_cache_stamp(conn: sqlite3.Connection) -> Tuple[str, int, int]:
+    row = conn.execute("SELECT value FROM meta WHERE key='last_indexed';").fetchone()
+    last_indexed = row[0] if row and row[0] else ""
+    cnt, max_id = conn.execute("SELECT COUNT(*), COALESCE(MAX(id), 0) FROM chunks;").fetchone()
+    return (last_indexed, int(cnt), int(max_id))
+
+
+def _invalidate_vector_cache(db_path: Optional[Path] = None) -> None:
+    with _VECTOR_CACHE_LOCK:
+        if db_path is None:
+            _VECTOR_CACHE.clear()
+        else:
+            _VECTOR_CACHE.pop(str(db_path.resolve()), None)
+
+
+def _load_cached_vectors(
+    db_path: Path,
+    conn: sqlite3.Connection,
+) -> Tuple[List[Tuple[Any, ...]], np.ndarray, bool]:
+    """Return (meta_rows, contiguous_matrix_f32, cache_hit) for a repo SQLite DB."""
+    key = str(db_path.resolve())
+    try:
+        stamp = _db_cache_stamp(conn)
+    except sqlite3.Error:
+        stamp = ("", 0, 0)
+
+    with _VECTOR_CACHE_LOCK:
+        entry = _VECTOR_CACHE.get(key)
+        if entry is not None and entry[0] == stamp:
+            return entry[1], entry[2], True
+
+    raw_rows = conn.execute(
+        "SELECT id, file_path, abs_path, start_line, end_line, symbol, content, embedding, modality, page FROM chunks;"
+    ).fetchall()
+    if not raw_rows:
+        return [], np.zeros((0, 768), dtype=np.float32), False
+
+    meta_rows: List[Tuple[Any, ...]] = []
+    vec_list: List[np.ndarray] = []
+    expected_dim: Optional[int] = None
+    for row in raw_rows:
+        arr = np.frombuffer(row[7], dtype=np.float32)
+        if arr.size == 0:
+            continue
+        if expected_dim is None:
+            expected_dim = arr.shape[0]
+        if arr.shape[0] != expected_dim:
+            continue
+        meta_rows.append(
+            (row[0], row[1], row[2], row[3], row[4], row[5], row[6], row[8], row[9])
+        )
+        vec_list.append(arr)
+
+    if not vec_list:
+        return [], np.zeros((0, 768), dtype=np.float32), False
+
+    matrix = np.ascontiguousarray(np.vstack(vec_list), dtype=np.float32)
+    if matrix.nbytes <= _VECTOR_CACHE_MAX_BYTES:
+        with _VECTOR_CACHE_LOCK:
+            if len(_VECTOR_CACHE) >= _VECTOR_CACHE_MAX_REPOS and key not in _VECTOR_CACHE:
+                oldest_key = next(iter(_VECTOR_CACHE))
+                _VECTOR_CACHE.pop(oldest_key, None)
+            _VECTOR_CACHE[key] = (stamp, meta_rows, matrix)
+
+    return meta_rows, matrix, False
+
 
 def _get_cached_embedder(backend: str = "auto") -> JinaCodeEmbedder:
     if backend not in _EMBEDDER_CACHE:
@@ -664,6 +737,7 @@ def unload_cached_embedder() -> None:
     for emb in _EMBEDDER_CACHE.values():
         emb.unload()
     _EMBEDDER_CACHE.clear()
+    _invalidate_vector_cache()
 
 
 def init_db(conn: sqlite3.Connection) -> None:
@@ -689,10 +763,15 @@ def init_db(conn: sqlite3.Connection) -> None:
             line_count INTEGER NOT NULL,
             file_hash TEXT NOT NULL,
             is_entry_point INTEGER NOT NULL,
-            updated_at REAL NOT NULL
+            updated_at REAL NOT NULL,
+            file_mtime REAL
         );
         """
     )
+    # Non-destructive column backfill for existing v3 databases
+    file_cols = {r[1] for r in conn.execute("PRAGMA table_info(files);").fetchall()}
+    if "file_mtime" not in file_cols:
+        conn.execute("ALTER TABLE files ADD COLUMN file_mtime REAL;")
     conn.execute(
         """
         CREATE TABLE IF NOT EXISTS chunks (
@@ -960,9 +1039,13 @@ def index_repository(
             conn.execute("DELETE FROM files;")
             conn.commit()
 
-        existing_hashes: Dict[str, str] = dict(
-            conn.execute("SELECT file_path, file_hash FROM files;").fetchall()
-        )
+        existing_rows = conn.execute(
+            "SELECT file_path, file_hash, size_bytes, file_mtime FROM files;"
+        ).fetchall()
+        existing_hashes: Dict[str, str] = {r[0]: r[1] for r in existing_rows}
+        existing_stats: Dict[str, Tuple[int, Optional[float]]] = {
+            r[0]: (int(r[2]), float(r[3]) if r[3] is not None else None) for r in existing_rows
+        }
 
         git_fast = None if (force_reindex or not existing_hashes) else _try_git_changed_paths(root, last_git_head)
 
@@ -988,7 +1071,11 @@ def index_repository(
             changed_paths = {f.rel_path for f in changed_files}
             chunks_to_embed = [c for c in scan_result.chunks if c.file_path in changed_paths]
         else:
-            scan_result = scan_repository(str(root))
+            scan_result = scan_repository(
+                str(root),
+                existing_hashes=existing_hashes if existing_hashes else None,
+                existing_stats=existing_stats if existing_stats else None,
+            )
             current_paths = {f.rel_path for f in scan_result.files}
             removed_paths = set(existing_hashes.keys()) - current_paths
             if removed_paths:
@@ -1000,6 +1087,22 @@ def index_repository(
                 for f in scan_result.files
                 if existing_hashes.get(f.rel_path) != f.file_hash
             ]
+            # Backfill file_mtime for unchanged files whose hash matched (enables zero-read stat skip next call)
+            mtime_updates = [
+                (f.mtime, f.rel_path)
+                for f in scan_result.files
+                if f.mtime
+                and existing_hashes.get(f.rel_path) == f.file_hash
+                and (
+                    existing_stats.get(f.rel_path) is None
+                    or existing_stats[f.rel_path][1] is None
+                    or abs(existing_stats[f.rel_path][1] - f.mtime) >= 1e-3
+                )
+            ]
+            if mtime_updates:
+                conn.executemany("UPDATE files SET file_mtime = ? WHERE file_path = ?;", mtime_updates)
+                conn.commit()
+
             changed_paths = {f.rel_path for f in changed_files}
             chunks_to_embed = [c for c in scan_result.chunks if c.file_path in changed_paths]
             current_head = _get_git_head(root)
@@ -1164,8 +1267,8 @@ def index_repository(
                 conn.executemany(
                     """
                     INSERT OR REPLACE INTO files
-                    (file_path, abs_path, ext, size_bytes, line_count, file_hash, is_entry_point, updated_at)
-                    VALUES (?, ?, ?, ?, ?, ?, ?, ?);
+                    (file_path, abs_path, ext, size_bytes, line_count, file_hash, is_entry_point, updated_at, file_mtime)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?);
                     """,
                     [
                         (
@@ -1177,6 +1280,7 @@ def index_repository(
                             f.file_hash,
                             1 if f.is_entry_point else 0,
                             now,
+                            f.mtime or None,
                         )
                         for f in batch_files
                     ],
@@ -1219,6 +1323,8 @@ def index_repository(
         total_chunks_in_db = conn.execute("SELECT COUNT(*) FROM chunks;").fetchone()[0]
     finally:
         conn.close()
+        if embedded_chunks_count > 0 or removed_paths or force_reindex:
+            _invalidate_vector_cache(db_path)
         if not keep_embedder_warm:
             embedder.unload()
 
@@ -1317,19 +1423,62 @@ def compute_lexical_bonus(query: str, file_path: str, content: str) -> float:
     return min(0.15, (path_ratio * 0.08) + (content_ratio * 0.07))
 
 
+_CAMEL_SPLIT_RE = re.compile(r"[A-Z]?[a-z]+|[A-Z]+(?=[A-Z][a-z]|\d|\b)|\d+")
+
+
+def _expand_identifier_tokens(tok: str) -> List[str]:
+    """Expand camelCase and snake_case identifiers into searchable sub-tokens while keeping the original."""
+    out = [tok]
+    for seg in re.split(r"[_.]+", tok):
+        if len(seg) >= 2 and seg != tok:
+            out.append(seg)
+        parts = _CAMEL_SPLIT_RE.findall(seg)
+        if len(parts) > 1:
+            for p in parts:
+                if len(p) >= 2:
+                    out.append(p)
+    return out
+
+
+def compute_symbol_bonus(query: str, symbol: str, file_path: str = "", modality: str = "code") -> float:
+    if not symbol or modality != "code":
+        return 0.0
+    if file_path.lower().endswith((".md", ".mdx", ".txt")):
+        return 0.0
+    q_tokens = {
+        t.lower()
+        for raw in re.findall(r"[a-zA-Z0-9_]{3,}", query)
+        for t in _expand_identifier_tokens(raw)
+        if t.lower() not in _QUERY_STOPWORDS and len(t) >= 3
+    }
+    if not q_tokens:
+        return 0.0
+    sym_lower = symbol.lower()
+    sym_tokens = {
+        t.lower()
+        for raw in re.findall(r"[a-zA-Z0-9_]{2,}", symbol)
+        for t in _expand_identifier_tokens(raw)
+    }
+    matched = sum(1 for qt in q_tokens if qt in sym_tokens or qt in sym_lower)
+    if not matched:
+        return 0.0
+    return min(0.03, 0.03 * (matched / len(q_tokens)))
+
+
 def _build_fts5_query(query: str) -> str:
-    tokens = re.findall(r"[a-zA-Z0-9_.]{2,}", query)
+    raw_tokens = re.findall(r"[a-zA-Z0-9_.]{2,}", query)
     seen: Set[str] = set()
     clean_tokens: List[str] = []
-    for tok in tokens:
-        low = tok.lower()
-        if low in _QUERY_STOPWORDS:
-            continue
-        if low not in seen:
-            seen.add(low)
-            safe_tok = tok.replace('"', '""')
-            clean_tokens.append(f'"{safe_tok}"')
-    return " OR ".join(clean_tokens[:12])
+    for raw in raw_tokens:
+        for tok in _expand_identifier_tokens(raw):
+            low = tok.lower()
+            if low in _QUERY_STOPWORDS or len(tok) < 2:
+                continue
+            if low not in seen:
+                seen.add(low)
+                safe_tok = tok.replace('"', '""')
+                clean_tokens.append(f'"{safe_tok}"')
+    return " OR ".join(clean_tokens[:16])
 
 
 def search_repository(
@@ -1344,6 +1493,7 @@ def search_repository(
     enable_vlm: bool = False,
     embed_budget_seconds: Optional[float] = None,
     max_files_guard: Optional[int] = None,
+    path_prefix: Optional[str] = None,
 ) -> List[SearchHit]:
     if auto_index:
         index_repository(
@@ -1376,17 +1526,8 @@ def search_repository(
             t_db0 = time.perf_counter()
             conn = sqlite3.connect(str(db_path), timeout=30.0)
 
-        if modality:
-            rows = conn.execute(
-                "SELECT id, file_path, abs_path, start_line, end_line, symbol, content, embedding, modality, page FROM chunks WHERE modality = ?;",
-                (modality,),
-            ).fetchall()
-        else:
-            rows = conn.execute(
-                "SELECT id, file_path, abs_path, start_line, end_line, symbol, content, embedding, modality, page FROM chunks;"
-            ).fetchall()
-
-        if not rows:
+        meta_rows, full_matrix, vec_cache_hit = _load_cached_vectors(db_path, conn)
+        if not meta_rows:
             return []
 
         bm25_ranks: Dict[int, int] = {}
@@ -1411,36 +1552,36 @@ def search_repository(
         conn.close()
     db_ms = (time.perf_counter() - t_db0) * 1000.0
 
+    # Apply optional modality and path_prefix filters against cached metadata + matrix
+    norm_prefix = path_prefix.replace("\\", "/").strip("/") if path_prefix else None
+    if modality or norm_prefix:
+        keep_indices: List[int] = []
+        valid_rows: List[Tuple[Any, ...]] = []
+        for i, row in enumerate(meta_rows):
+            row_fp = row[1]
+            row_mod = row[7] or "code"
+            if modality and row_mod != modality:
+                continue
+            if norm_prefix and not (row_fp == norm_prefix or row_fp.startswith(norm_prefix + "/")):
+                continue
+            keep_indices.append(i)
+            valid_rows.append(row)
+        if not valid_rows:
+            return []
+        cand_matrix = full_matrix[keep_indices]
+    else:
+        valid_rows = meta_rows
+        cand_matrix = full_matrix
+
     t_q0 = time.perf_counter()
     embedder = _get_cached_embedder(backend)
     q_vec = embedder.encode([query])[0]
     embed_query_ms = (time.perf_counter() - t_q0) * 1000.0
 
     t_sc0 = time.perf_counter()
-
-    dim = q_vec.shape[0]
-    valid_rows = []
-    if _rust_core is not None:
-        raw_scores = _rust_core.cosine_scores([row[7] for row in rows], q_vec.tolist())
-        score_list: List[float] = []
-        for row, sc in zip(rows, raw_scores):
-            if sc is not None:
-                valid_rows.append(row)
-                score_list.append(sc)
-        if not score_list:
-            return []
-        semantic_scores = np.array(score_list, dtype=np.float32)
-    else:
-        vec_list = []
-        for row in rows:
-            arr = np.frombuffer(row[7], dtype=np.float32)
-            if arr.shape[0] == dim:
-                valid_rows.append(row)
-                vec_list.append(arr)
-        if not vec_list:
-            return []
-        matrix = np.vstack(vec_list)
-        semantic_scores = matrix @ q_vec
+    if cand_matrix.shape[1] != q_vec.shape[0]:
+        return []
+    semantic_scores = cand_matrix @ q_vec
 
     # Compute 1-based vector rank per chunk_id
     order = np.argsort(-semantic_scores)
@@ -1453,7 +1594,7 @@ def search_repository(
 
     scored_candidates: List[SearchHit] = []
     for idx, row in enumerate(valid_rows):
-        chunk_id, file_path, abs_path, start_line, end_line, symbol, content, _, row_modality, row_page = row
+        chunk_id, file_path, abs_path, start_line, end_line, symbol, content, row_modality, row_page = row
         cid = int(chunk_id)
         sem_score = float(semantic_scores[idx])
         v_rank = vec_ranks[cid]
@@ -1465,8 +1606,9 @@ def search_repository(
         norm_rrf = rrf / max_rrf
 
         lex_bonus = min(0.10, compute_lexical_bonus(query, file_path, content))
+        sym_bonus = compute_symbol_bonus(query, symbol or "", file_path=file_path, modality=row_modality or "code")
         prio_adj = _source_priority_adjustment(query, file_path, row_modality or "code") if not modality else 0.0
-        hybrid_score = round((0.65 * sem_score) + (0.25 * norm_rrf) + lex_bonus + prio_adj, 4)
+        hybrid_score = round((0.65 * sem_score) + (0.25 * norm_rrf) + lex_bonus + sym_bonus + prio_adj, 4)
 
         scored_candidates.append(
             SearchHit(
@@ -1514,9 +1656,10 @@ def search_repository(
         meta={
             "backend": embedder.active_backend or backend,
             "modality": modality or "all",
+            "path_prefix": norm_prefix or "",
             "candidates": len(valid_rows),
             "hits": len(selected),
-            "rust_cosine": _rust_core is not None,
+            "vec_cache_hit": vec_cache_hit,
         },
     )
 
@@ -1691,6 +1834,7 @@ def clean_caches(
     deleted_files: List[str] = []
     freed_bytes = 0
     for db_file in targets:
+        _invalidate_vector_cache(db_file)
         for candidate in (
             db_file,
             db_file.with_name(db_file.name + "-wal"),

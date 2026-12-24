@@ -20,7 +20,7 @@ from telemetry import log_event
 
 SERVER_INFO = {
     "name": "local-rag",
-    "version": "2.2.0",
+    "version": "2.3.0",
 }
 
 MCP_EMBED_BUDGET_SECONDS = 45.0
@@ -96,6 +96,15 @@ TOOLS = [
                     "type": "string",
                     "enum": ["code", "doc", "table", "equation", "image"],
                     "description": "Optional modality filter (code, doc, table, equation, image).",
+                },
+                "path_prefix": {
+                    "type": "string",
+                    "description": "Optional relative folder or file prefix to scope search results (e.g. 'src/api' or 'Pertemuan_5').",
+                },
+                "auto_index": {
+                    "type": "boolean",
+                    "description": "Auto-sync incremental changes before searching (default True; set False for instant read-only follow-up searches).",
+                    "default": True,
                 },
             },
             "required": ["repo_path", "query"],
@@ -233,9 +242,16 @@ TOOLS = [
 ]
 
 
+def _require_arg(arguments: Dict[str, Any], key: str, tool_name: str) -> Any:
+    val = arguments.get(key)
+    if val is None or (isinstance(val, str) and not val.strip()):
+        raise ValueError(f"Missing required argument '{key}' for {tool_name}.")
+    return val
+
+
 def handle_tool_call(name: str, arguments: Dict[str, Any]) -> str:
     if name == "local_rag_index":
-        repo_path = arguments["repo_path"]
+        repo_path = str(_require_arg(arguments, "repo_path", name))
         force = bool(arguments.get("force", False))
         enable_vlm = bool(arguments.get("enable_vlm", False))
         allow_large_repo = bool(arguments.get("allow_large_repo", False))
@@ -255,15 +271,19 @@ def handle_tool_call(name: str, arguments: Dict[str, Any]) -> str:
         return json.dumps(payload, indent=2)
 
     if name == "local_rag_search":
-        repo_path = arguments["repo_path"]
-        query = arguments["query"]
+        repo_path = str(_require_arg(arguments, "repo_path", name))
+        query = str(_require_arg(arguments, "query", name))
         top_k = int(arguments.get("top_k", 5))
         modality = arguments.get("modality")
+        path_prefix = arguments.get("path_prefix")
+        auto_index = bool(arguments.get("auto_index", True))
         hits = search_repository(
             repo_path,
             query=query,
             top_k=top_k,
             modality=modality,
+            path_prefix=path_prefix,
+            auto_index=auto_index,
             enable_vlm=False,
             embed_budget_seconds=MCP_SEARCH_EMBED_BUDGET_SECONDS,
             max_files_guard=MCP_MAX_FILES_GUARD,
@@ -284,8 +304,8 @@ def handle_tool_call(name: str, arguments: Dict[str, Any]) -> str:
         return "\n\n".join(lines) if lines else "No matching chunks found."
 
     if name == "local_rag_ask":
-        repo_path = arguments["repo_path"]
-        query = arguments["query"]
+        repo_path = str(_require_arg(arguments, "repo_path", name))
+        query = str(_require_arg(arguments, "query", name))
         top_k = int(arguments.get("top_k", 5))
         hits = search_repository(
             repo_path,
@@ -303,14 +323,14 @@ def handle_tool_call(name: str, arguments: Dict[str, Any]) -> str:
         return f"### Local RAG Summary\n\n{summary}\n\n### Retrieved References\n{refs}"
 
     if name == "local_rag_map":
-        repo_path = arguments["repo_path"]
+        repo_path = str(_require_arg(arguments, "repo_path", name))
         save_to_repo = bool(arguments.get("save_to_repo", True))
         out_path = str(Path(repo_path).resolve() / "PROJECT_MAP.md") if save_to_repo else None
         return generate_project_map(repo_path=repo_path, output_path=out_path)
 
     if name == "local_rag_read_range":
-        root = Path(arguments["repo_path"]).resolve()
-        raw_fp = Path(arguments["file_path"])
+        root = Path(str(_require_arg(arguments, "repo_path", name))).resolve()
+        raw_fp = Path(str(_require_arg(arguments, "file_path", name)))
         target = (raw_fp if raw_fp.is_absolute() else (root / raw_fp)).resolve()
         try:
             rel = target.relative_to(root).as_posix()
@@ -321,26 +341,26 @@ def handle_tool_call(name: str, arguments: Dict[str, Any]) -> str:
 
         all_lines = target.read_text(encoding="utf-8", errors="replace").splitlines()
         total = len(all_lines)
-        start = max(1, int(arguments["start_line"]))
-        end = min(total, int(arguments["end_line"]))
+        start = max(1, int(_require_arg(arguments, "start_line", name)))
+        end = min(total, int(_require_arg(arguments, "end_line", name)))
         if start > end:
             return f"File `{rel}` has {total} lines (requested {start}-{end} is empty)."
         numbered = "\n".join(f"{ln}: {all_lines[ln - 1]}" for ln in range(start, end + 1))
         return f"### `{rel}` (lines {start}-{end} of {total})\n```\n{numbered}\n```"
 
     if name == "local_rag_coverage":
-        return json.dumps(compute_coverage(arguments["repo_path"]), indent=2)
+        return json.dumps(compute_coverage(str(_require_arg(arguments, "repo_path", name))), indent=2)
 
     if name == "local_rag_eval":
         res = evaluate_repository(
-            arguments["repo_path"],
+            str(_require_arg(arguments, "repo_path", name)),
             eval_file=arguments.get("eval_file"),
             top_k=int(arguments.get("top_k", 5)),
         )
         return json.dumps(res, indent=2)
 
     if name == "local_rag_cache":
-        action = arguments["action"]
+        action = str(_require_arg(arguments, "action", name))
         if action == "list":
             return json.dumps(list_caches(), indent=2)
         if action == "clean":
@@ -402,6 +422,21 @@ def main() -> None:
                     "result": {
                         "content": [{"type": "text", "text": text_out}],
                         "isError": False,
+                    },
+                }
+            except ValueError as err:
+                log_event(
+                    "mcp_error",
+                    repo=str(tool_args.get("repo_path", "")),
+                    stages_ms={},
+                    meta={"tool": tool_name, "error": str(err)},
+                )
+                resp = {
+                    "jsonrpc": "2.0",
+                    "id": msg_id,
+                    "result": {
+                        "content": [{"type": "text", "text": f"Invalid arguments for {tool_name}: {err}"}],
+                        "isError": True,
                     },
                 }
             except Exception as err:
