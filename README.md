@@ -28,7 +28,7 @@ A **100% local codebase & multimodal document indexing tool** that maps reposito
 
 > **Portfolio Guideline**
 > - *The Problem: AI coding assistants burn through cloud tokens and risk exposing private code/documents when scanning entire repositories from scratch, while heavy local LLMs and multimodal pipelines fail on entry-level laptops (4GB VRAM).*
-> - *Real-World Scenario: Imagine onboarding onto an unfamiliar repo containing 200+ source files alongside PDF specs, Excel benchmarks, PowerPoint decks, and architecture diagrams on a 4GB VRAM laptop. Instead of feeding raw files into cloud APIs, `LocaMultimodallRAG` indexes both code and multimodal documents into a single SQLite v3 + FTS5 database, uses hybrid search (Jina Code Embeddings + BM25 fused via RRF with `modality` and `page` metadata) to pinpoint exact functions, tables, equations, or pages, and hands only those snippets to the coding agent via MCP (`local_rag_search` + `local_rag_read_range`).*
+> - *Real-World Scenario: Imagine onboarding onto an unfamiliar repo containing 200+ source files alongside PDF specs, Excel benchmarks, PowerPoint decks, and architecture diagrams on a 4GB VRAM laptop. Instead of feeding raw files into cloud APIs, `Local Multimodal RAG` indexes both code and multimodal documents into a single SQLite v3 + FTS5 database, uses hybrid search (Jina Code Embeddings + BM25 fused via RRF with `modality` and `page` metadata) to pinpoint exact functions, tables, equations, or pages, and hands only those snippets to the coding agent via MCP (`local_rag_search` + `local_rag_read_range`).*
 > - *Key Engineering Highlights: AST/brace-aware code chunking, zip-bomb/pixel-bomb-guarded multimodal parsers (`PyMuPDF`, `python-docx`, `python-pptx`, `openpyxl`, `Pillow`), Markdown table & LaTeX `$$...$$` extraction, strict 4GB VRAM handoff across Ollama VLM (`qwen3-vl:4b`), Jina embedder, and `Qwen3.5-4B-GGUF:Q4_K_M`, SHA-256 + `git diff` incremental auto-sync, SQLite VLM image-hash cache + KV cache tuning, optional PyO3 Rust accelerator (`1.52x` faster scan / `~27%` faster cosine scoring), and deterministic coverage + golden-set evaluation.*
 
 ---
@@ -72,8 +72,7 @@ pip install onnx onnxruntime
 
 # Pull local embedding, summarizer, and optional VLM models in Ollama
 ollama pull unclemusclez/jina-embeddings-v2-base-code
-ollama pull hf.co/unsloth/Qwen3.5-4B-GGUF:Q4_K_M
-ollama pull hf.co/unsloth/Qwen3.5-4B-GGUF:Q4_K_M  # Optional: local GGUF summarizer (override via LOCAL_RAG_LLM_MODEL)
+ollama pull hf.co/unsloth/Qwen3.5-4B-GGUF:Q4_K_M  # Local GGUF summarizer (override via LOCAL_RAG_LLM_MODEL)
 ollama pull qwen3-vl:4b                          # Optional: local VLM for image captioning (override via LOCAL_RAG_VLM_MODEL)
 
 # Recommended on 4GB VRAM GPUs (halves Ollama KV cache VRAM & prevents CPU spill):
@@ -194,6 +193,8 @@ pip install --force-reinstall --no-deps rust_core/target/wheels/local_rag_core-*
 
 ## Anti-Timeout Checkpointing & Optional Remote GPU Offload (Colab G4 96GB)
 
+- **Skip-Before-Parse Non-Git Sync & Zero-Truncation Tables:** Unchanged PDF/Office/code files on non-git folders skip parsing via `(size, mtime)` + SHA-256 checks before invoking parsers; long Markdown/PDF/DOCX/PPTX tables split by row boundaries repeating headers on every chunk (`truncated=False`).
+- **In-Memory Vector Matrix Cache & Scoped Hybrid Search:** Warm queries score against a bounded contiguous float32 matrix cache (auto-invalidated on DB/WAL writes) with `camelCase`/`snake_case` FTS5 expansion, symbol-match bonus, and optional MCP `path_prefix` + `auto_index` parameters.
 - **Checkpointed Batch Indexing & Safety Guards:** MCP `local_rag_index` commits file-aligned batches (256 chunks per checkpoint) within a **45s budget** (`30s` during `local_rag_search` auto-index) and protects against accidental OS-root or >5,000-file scans unless `allow_large_repo=true`. Large repos save partial progress and resume cleanly on the next call.
 - **MCP Background Warmup & Error Telemetry:** `mcp_server.py` warms the cached `onnx-fp16` CUDA session in the background on `initialize` (with cached `.opt.onnx` optimized graphs) and logs `mcp_error` events to `data/localrag.log.jsonl`.
 - **Optional Remote GPU Offload (Google Colab G4 96GB / L4 / A100):** Supported via `remote_gpu.py` (`LOCAL_RAG_REMOTE_URL` + `LOCAL_RAG_REMOTE_TOKEN` or `--remote-url`). Bulk indexing (`>= 32` chunks) offloads over authenticated HTTPS while single-query search stays instant on local GPU—with automatic local fallback if the remote worker disconnects.
