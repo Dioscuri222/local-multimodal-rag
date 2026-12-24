@@ -138,20 +138,34 @@ def extract_markdown_multimodal_chunks(
             eq_text = "\n".join(lines[start : end + 1]).strip()
             if eq_text:
                 eq_idx += 1
-                truncated = len(eq_text) > max_chars
-                chunks.append(
-                    CodeChunk(
-                        file_path=rel_path,
+                if len(eq_text) <= max_chars:
+                    chunks.append(
+                        CodeChunk(
+                            file_path=rel_path,
+                            abs_path=abs_path,
+                            start_line=start + 1,
+                            end_line=end + 1,
+                            content=eq_text,
+                            file_hash=file_hash,
+                            symbol=f"md_equation_{eq_idx}",
+                            truncated=False,
+                            modality="equation",
+                        )
+                    )
+                else:
+                    eq_parts = _split_text_chunks(
+                        eq_text,
+                        rel_path=rel_path,
                         abs_path=abs_path,
-                        start_line=start + 1,
-                        end_line=end + 1,
-                        content=eq_text[:max_chars],
                         file_hash=file_hash,
                         symbol=f"md_equation_{eq_idx}",
-                        truncated=truncated,
                         modality="equation",
+                        max_chars=max_chars,
                     )
-                )
+                    for part in eq_parts:
+                        part.start_line = start + 1
+                        part.end_line = end + 1
+                    chunks.extend(eq_parts)
             continue
 
         # Markdown pipe table: header row + separator row + body rows
@@ -163,18 +177,16 @@ def extract_markdown_multimodal_chunks(
             end = j - 1
             table_text = "\n".join(lines[start : end + 1]).strip()
             table_idx += 1
-            truncated = len(table_text) > max_chars
-            chunks.append(
-                CodeChunk(
-                    file_path=rel_path,
+            chunks.extend(
+                _split_markdown_table_chunks(
+                    table_text=table_text,
+                    rel_path=rel_path,
                     abs_path=abs_path,
-                    start_line=start + 1,
-                    end_line=end + 1,
-                    content=table_text[:max_chars],
                     file_hash=file_hash,
                     symbol=f"md_table_{table_idx}",
-                    truncated=truncated,
-                    modality="table",
+                    start_line=start + 1,
+                    end_line=end + 1,
+                    max_chars=max_chars,
                 )
             )
             i = j
@@ -221,6 +233,152 @@ def _format_rows_as_markdown_table(rows: List[List[Any]]) -> str:
     sep = "| " + " | ".join(["---"] * width) + " |"
     body = ["| " + " | ".join(r) + " |" for r in padded[1:]]
     return "\n".join([header, sep] + body)
+
+
+def _split_markdown_table_chunks(
+    table_text: str,
+    rel_path: str,
+    abs_path: str,
+    file_hash: str,
+    symbol: str,
+    start_line: int = 1,
+    end_line: Optional[int] = None,
+    page: Optional[int] = None,
+    max_chars: int = 3200,
+) -> List[CodeChunk]:
+    """Split large Markdown tables by row boundaries, repeating header + separator on every chunk."""
+    clean = table_text.strip()
+    if not clean:
+        return []
+    lines = clean.splitlines()
+    computed_end = end_line if end_line is not None else max(start_line, start_line + len(lines) - 1)
+    if len(clean) <= max_chars:
+        return [
+            CodeChunk(
+                file_path=rel_path,
+                abs_path=abs_path,
+                start_line=start_line,
+                end_line=computed_end,
+                content=clean,
+                file_hash=file_hash,
+                symbol=symbol,
+                truncated=False,
+                modality="table",
+                page=page,
+            )
+        ]
+
+    if len(lines) < 3 or not _MD_TABLE_SEP_RE.match(lines[1]):
+        parts = _split_text_chunks(
+            clean,
+            rel_path=rel_path,
+            abs_path=abs_path,
+            file_hash=file_hash,
+            symbol=symbol,
+            modality="table",
+            page=page,
+            max_chars=max_chars,
+        )
+        for p in parts:
+            p.start_line = start_line
+            p.end_line = computed_end
+        return parts
+
+    header_lines = [lines[0], lines[1]]
+    header_prefix = "\n".join(header_lines)
+    if len(header_prefix) + 2 >= max_chars:
+        parts = _split_text_chunks(
+            clean,
+            rel_path=rel_path,
+            abs_path=abs_path,
+            file_hash=file_hash,
+            symbol=symbol,
+            modality="table",
+            page=page,
+            max_chars=max_chars,
+        )
+        for p in parts:
+            p.start_line = start_line
+            p.end_line = computed_end
+        return parts
+
+    body_rows = lines[2:]
+    chunks: List[CodeChunk] = []
+    cur_rows: List[str] = []
+    cur_len = len(header_prefix)
+    cur_first_idx = 0
+    part = 0
+
+    def _flush(rows_buf: List[str], first_body_idx: int, last_body_idx: int) -> None:
+        nonlocal part
+        if not rows_buf:
+            return
+        part += 1
+        sym = symbol if part == 1 else f"{symbol}_part{part}"
+        content = header_prefix + "\n" + "\n".join(rows_buf)
+        s_ln = start_line if part == 1 else start_line + 2 + first_body_idx
+        e_ln = min(computed_end, start_line + 2 + last_body_idx) if end_line is not None else max(1, len(content.splitlines()))
+        chunks.append(
+            CodeChunk(
+                file_path=rel_path,
+                abs_path=abs_path,
+                start_line=s_ln,
+                end_line=max(s_ln, e_ln),
+                content=content,
+                file_hash=file_hash,
+                symbol=sym,
+                truncated=False,
+                modality="table",
+                page=page,
+            )
+        )
+
+    avail_for_row = max(64, max_chars - len(header_prefix) - 1)
+    for idx, row in enumerate(body_rows):
+        if len(row) > avail_for_row:
+            _flush(cur_rows, cur_first_idx, idx - 1)
+            cur_rows = []
+            cur_len = len(header_prefix)
+            # Split single oversized row across multiple chunks keeping header context
+            pos = 0
+            while pos < len(row):
+                piece = row[pos : pos + avail_for_row]
+                part += 1
+                sym = symbol if part == 1 else f"{symbol}_part{part}"
+                content = header_prefix + "\n" + piece
+                s_ln = start_line + 2 + idx
+                chunks.append(
+                    CodeChunk(
+                        file_path=rel_path,
+                        abs_path=abs_path,
+                        start_line=s_ln,
+                        end_line=s_ln,
+                        content=content,
+                        file_hash=file_hash,
+                        symbol=sym,
+                        truncated=False,
+                        modality="table",
+                        page=page,
+                    )
+                )
+                pos += avail_for_row
+            cur_first_idx = idx + 1
+            continue
+
+        added_len = 1 + len(row)
+        if cur_rows and (cur_len + added_len) > max_chars:
+            _flush(cur_rows, cur_first_idx, idx - 1)
+            cur_rows = [row]
+            cur_len = len(header_prefix) + added_len
+            cur_first_idx = idx
+        else:
+            if not cur_rows:
+                cur_first_idx = idx
+            cur_rows.append(row)
+            cur_len += added_len
+
+    _flush(cur_rows, cur_first_idx, len(body_rows) - 1)
+    return chunks
 
 
 def _split_text_chunks(
@@ -303,42 +461,41 @@ def parse_pdf_file(
                 )
                 for eq_idx, m in enumerate(_LATEX_BLOCK_RE.finditer(page_text), 1):
                     eq = f"$$\n{m.group(1).strip()}\n$$"
-                    chunks.append(
-                        CodeChunk(
-                            file_path=rel_path,
+                    chunks.extend(
+                        _split_text_chunks(
+                            eq,
+                            rel_path=rel_path,
                             abs_path=abs_path,
-                            start_line=1,
-                            end_line=max(1, len(eq.splitlines())),
-                            content=eq[:max_chars],
                             file_hash=file_hash,
                             symbol=f"page_{page_num}_equation_{eq_idx}",
-                            truncated=len(eq) > max_chars,
                             modality="equation",
                             page=page_num,
+                            max_chars=max_chars,
                         )
                     )
 
-            # Extract structured tables if supported by PyMuPDF version
+            # Extract structured tables if supported by PyMuPDF version (fast pre-check skips plain-text pages)
             if hasattr(page, "find_tables"):
                 try:
-                    finder = page.find_tables()
-                    for t_idx, tbl in enumerate(getattr(finder, "tables", []), 1):
-                        md_tbl = _format_rows_as_markdown_table(tbl.extract())
-                        if md_tbl:
-                            chunks.append(
-                                CodeChunk(
-                                    file_path=rel_path,
-                                    abs_path=abs_path,
-                                    start_line=1,
-                                    end_line=max(1, len(md_tbl.splitlines())),
-                                    content=md_tbl[:max_chars],
-                                    file_hash=file_hash,
-                                    symbol=f"page_{page_num}_table_{t_idx}",
-                                    truncated=len(md_tbl) > max_chars,
-                                    modality="table",
-                                    page=page_num,
+                    has_drawings = True
+                    if hasattr(page, "get_drawings"):
+                        has_drawings = bool(page.get_drawings())
+                    if has_drawings:
+                        finder = page.find_tables()
+                        for t_idx, tbl in enumerate(getattr(finder, "tables", []), 1):
+                            md_tbl = _format_rows_as_markdown_table(tbl.extract())
+                            if md_tbl:
+                                chunks.extend(
+                                    _split_markdown_table_chunks(
+                                        table_text=md_tbl,
+                                        rel_path=rel_path,
+                                        abs_path=abs_path,
+                                        file_hash=file_hash,
+                                        symbol=f"page_{page_num}_table_{t_idx}",
+                                        page=page_num,
+                                        max_chars=max_chars,
+                                    )
                                 )
-                            )
                 except Exception:
                     pass
 
@@ -419,17 +576,14 @@ def parse_docx_file(
         rows = [[cell.text.strip() for cell in row.cells] for row in table.rows]
         md_tbl = _format_rows_as_markdown_table(rows)
         if md_tbl:
-            chunks.append(
-                CodeChunk(
-                    file_path=rel_path,
+            chunks.extend(
+                _split_markdown_table_chunks(
+                    table_text=md_tbl,
+                    rel_path=rel_path,
                     abs_path=abs_path,
-                    start_line=1,
-                    end_line=max(1, len(md_tbl.splitlines())),
-                    content=md_tbl[:max_chars],
                     file_hash=file_hash,
                     symbol=f"docx_table_{t_idx}",
-                    truncated=len(md_tbl) > max_chars,
-                    modality="table",
+                    max_chars=max_chars,
                 )
             )
 
@@ -461,18 +615,15 @@ def parse_pptx_file(
                 rows = [[cell.text.strip() for cell in row.cells] for row in shape.table.rows]
                 md_tbl = _format_rows_as_markdown_table(rows)
                 if md_tbl:
-                    chunks.append(
-                        CodeChunk(
-                            file_path=rel_path,
+                    chunks.extend(
+                        _split_markdown_table_chunks(
+                            table_text=md_tbl,
+                            rel_path=rel_path,
                             abs_path=abs_path,
-                            start_line=1,
-                            end_line=max(1, len(md_tbl.splitlines())),
-                            content=md_tbl[:max_chars],
                             file_hash=file_hash,
                             symbol=f"slide_{s_idx}_table_{t_idx}",
-                            truncated=len(md_tbl) > max_chars,
-                            modality="table",
                             page=s_idx,
+                            max_chars=max_chars,
                         )
                     )
             elif getattr(shape, "has_text_frame", False):
